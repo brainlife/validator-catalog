@@ -181,3 +181,31 @@ def test_uploaded_file_missing_from_rules_is_still_linked(tmp_path):
     product = validate.run(work, RULES)
     assert os.path.islink(work / "output" / "extra.txt")
     assert any("extra" in w for w in product["warnings"])
+
+
+def test_whole_directory_datatype_links_its_contents(tmp_path):
+    # raw and neuro/dtiinit: the datatype is the whole upload directory (dirname ".")
+    up = tmp_path / "task" / "upload"
+    write(up, "a.txt", "a")
+    write(up, "sub/b.txt", "b")
+    work = tmp_path / "validator"
+    work.mkdir()
+    config = {"output": "../task/upload/.", "_outputs": [{"id": "upload", "datatype": "raw"}]}
+    (work / "config.json").write_text(json.dumps(config))
+    rules = {"raw": {"name": "raw", "files": [{"id": "output", "dirname": ".", "required": True}]}}
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert (work / "output" / "a.txt").read_text() == "a"
+    assert (work / "output" / "sub" / "b.txt").read_text() == "b"
+
+
+def test_dirname_with_trailing_slash_is_linked(tmp_path):
+    up = tmp_path / "task" / "upload"
+    write(up, "data/m.bin", "m")
+    work = tmp_path / "validator"
+    work.mkdir()
+    config = {"mesh": "../task/upload/data/", "_outputs": [{"id": "upload", "datatype": "mesh"}]}
+    (work / "config.json").write_text(json.dumps(config))
+    rules = {"mesh": {"name": "mesh", "files": [{"id": "mesh", "dirname": "data/", "required": True}]}}
+    assert validate.run(work, rules)["errors"] == []
+    assert (work / "output" / "data" / "m.bin").read_text() == "m"
