@@ -152,6 +152,11 @@ def check_file(path, fmt):
 
 def _link(config_path, filename):
     os.makedirs("output", exist_ok=True)
+    filename = os.path.normpath(filename)
+    if filename == ".":  # the datatype is the whole upload directory (raw, neuro/dtiinit)
+        for entry in os.listdir(config_path):
+            _link(os.path.join(config_path, entry), entry)
+        return
     dest = os.path.join("output", filename)
     if os.path.lexists(dest):
         os.remove(dest)

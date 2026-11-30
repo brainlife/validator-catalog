@@ -50,6 +50,9 @@ Metadata, tags and datatype tags given at upload are passed through unchanged.
   python tools/bldt.py validator-rules ../validator-catalog/rules.json
   ```
 
+- `dirname: "."` (`raw`, `neuro/dtiinit`) means the datatype is the whole upload directory: each
+  entry in it is linked into `output/`.
+
 - A datatype uses this validator when its record on brainlife.io has
   `validator: brainlife/validator-catalog` and `validator_branch: main`. The catalog tool attaches
   it only to datatypes with no validator, and writes an undo log:
