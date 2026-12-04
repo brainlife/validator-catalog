@@ -6,6 +6,8 @@ import struct
 import subprocess
 import sys
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -131,6 +133,87 @@ def test_missing_required_file_is_an_error(tmp_path):
     del config["bvecs"]
     (work / "config.json").write_text(json.dumps(config))
     assert any("bvecs" in e for e in validate.run(work, RULES)["errors"])
+
+
+def test_missing_configured_required_file_is_an_error(tmp_path):
+    work = _upload(tmp_path)
+    (tmp_path / "task" / "upload" / "dwi.bvecs").unlink()
+    assert any("dwi.bvecs" in error for error in validate.run(work, RULES)["errors"])
+
+
+def test_fif_override_skips_missing_optional_app_outputs(tmp_path):
+    rules = json.loads((ROOT / "rules.json").read_text())
+    datatype = "608195ce89df435fd26893c1"
+    channels = "name\tstatus\nMEG001\tbad\n"
+    write(tmp_path / "task" / "override", "channels.tsv", channels)
+    work = tmp_path / "validator"
+    work.mkdir()
+    # Warehouse supplies paths for every datatype file, even absent optional outputs.
+    config = {file["id"]: "../task/override/" + file["filename"] for file in rules[datatype]["files"]}
+    config["_outputs"] = [{"id": "override", "datatype": datatype}]
+    (work / "config.json").write_text(json.dumps(config))
+
+    product = validate.run(work, rules)
+
+    assert product["errors"] == []
+    assert product["warnings"] == []
+    assert sorted(path.name for path in (work / "output").iterdir()) == ["channels.tsv"]
+    assert (work / "output" / "channels.tsv").read_text() == channels
+
+
+def test_html_skips_missing_optional_index(tmp_path):
+    rules = json.loads((ROOT / "rules.json").read_text())
+    write(tmp_path / "task" / "report", "html/report.html", "<html>Report</html>")
+    work = tmp_path / "validator"
+    work.mkdir()
+    config = {
+        "index": "../task/report/index.html",
+        "html": "../task/report/html",
+        "_outputs": [{"id": "report", "datatype": "5e56dc330f7fa604cc3cc291"}],
+    }
+    (work / "config.json").write_text(json.dumps(config))
+
+    product = validate.run(work, rules)
+
+    assert product["errors"] == []
+    assert sorted(path.name for path in (work / "output").iterdir()) == ["html"]
+    assert (work / "output" / "html" / "report.html").read_text() == "<html>Report</html>"
+
+
+def test_missing_configured_optional_directory_is_not_linked(tmp_path):
+    work = _upload(tmp_path)
+    rules = json.loads(json.dumps(RULES))
+    rules["58c33c5fe13a50849b25879b"]["files"].append({"id": "qc", "dirname": "qc", "required": False})
+    config = json.loads((work / "config.json").read_text())
+    config["qc"] = "../task/upload/qc"
+    (work / "config.json").write_text(json.dumps(config))
+
+    assert validate.run(work, rules)["errors"] == []
+    assert not os.path.lexists(work / "output" / "qc")
+
+
+@pytest.mark.parametrize("contents", ["valid", "empty", "invalid", "directory", "dangling_symlink"])
+def test_present_optional_file_is_still_validated(tmp_path, contents):
+    work = _upload(tmp_path)
+    optional = tmp_path / "task" / "upload" / "sbref.nii.gz"
+    if contents == "directory":
+        optional.mkdir()
+    elif contents == "dangling_symlink":
+        optional.symlink_to("missing.nii.gz")
+    else:
+        optional.write_bytes({"valid": gzip.compress(nifti1()), "empty": b"", "invalid": b"not gzip"}[contents])
+    config = json.loads((work / "config.json").read_text())
+    config["sbref"] = "../task/upload/sbref.nii.gz"
+    (work / "config.json").write_text(json.dumps(config))
+
+    product = validate.run(work, RULES)
+
+    if contents == "valid":
+        assert product["errors"] == []
+        assert (work / "output" / "sbref.nii.gz").read_bytes() == optional.read_bytes()
+        assert (work / "output" / "sbref.nii.gz").is_symlink()
+    else:
+        assert any("sbref.nii.gz" in error for error in product["errors"])
 
 
 def test_unknown_datatype_only_links_files(tmp_path):
