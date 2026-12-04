@@ -195,6 +195,10 @@ def run(workdir, rules):
             if f.get("required"):
                 product["errors"].append(f"required file {f['id']} ({target}) was not uploaded")
             continue
+        # App tasks configure every datatype path, including absent optional outputs.
+        # Keep checking entries that exist, including dangling symlinks.
+        if rule and not f.get("required") and not os.path.lexists(uploaded[f["id"]]):
+            continue
         try:
             fmt = f.get("format") or format_for(target, "dirname" in f and "filename" not in f)
             errors, warnings, info = check_file(uploaded[f["id"]], fmt)
