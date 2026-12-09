@@ -292,3 +292,69 @@ def test_dirname_with_trailing_slash_is_linked(tmp_path):
     rules = {"mesh": {"name": "mesh", "files": [{"id": "mesh", "dirname": "data/", "required": True}]}}
     assert validate.run(work, rules)["errors"] == []
     assert (work / "output" / "data" / "m.bin").read_text() == "m"
+
+
+# --- App outputs written to a folder (subdir) -------------------------------
+# brainlife hands the validator the datatype's file names inside the App's output folder, and archives only what the
+# validator links into output/. Maximilien Chaumon's MEEG Apps (2026-12-09) write one self-contained report.html.
+
+REPORT_HTML = "5e56dc330f7fa604cc3cc291"
+IMAGE_PNG = "59666a40b09297d8d8271dfc"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 16
+
+
+def _app_output(tmp, datatype, files, config_files):
+    for name, data in files.items():
+        write(tmp / "task" / "out_dir", name, data)
+    work = tmp / "validator"
+    work.mkdir()
+    config = {fid: f"../task/out_dir/{name}" for fid, name in config_files.items()}
+    config["_inputs"] = [{"id": "out_dir", "subdir": "out_dir", "task_id": "task", "datatype": datatype}]
+    config["_outputs"] = [{"id": "out_dir", "subdir": "output", "datatype": datatype}]
+    (work / "config.json").write_text(json.dumps(config))
+    return work, json.loads((ROOT / "rules.json").read_text())
+
+
+def test_single_file_html_report_passes_and_is_kept(tmp_path):
+    work, rules = _app_output(tmp_path, REPORT_HTML, {"report.html": "<html><img src='data:,'></html>"},
+                              {"index": "index.html", "html": "html"})
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert (work / "output" / "report.html").read_text().startswith("<html>")
+
+
+def test_html_report_with_no_html_file_is_still_an_error(tmp_path):
+    work, rules = _app_output(tmp_path, REPORT_HTML, {"notes.txt": "x"}, {"index": "index.html", "html": "html"})
+    assert validate.run(work, rules)["errors"] == ["html: expected a directory"]
+
+
+def test_png_with_another_name_passes_and_is_kept(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"psd.png": PNG}, {"image": "image.png"})
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert (work / "output" / "psd.png").read_bytes() == PNG
+
+
+def test_png_with_another_name_is_still_checked(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"psd.png": "not a png"}, {"image": "image.png"})
+    assert validate.run(work, rules)["errors"] == ["psd.png: does not look like a png file"]
+
+
+def test_extra_files_in_the_app_output_folder_are_kept_with_a_warning(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"image.png": PNG, "notes.txt": "x", "figs/a.svg": "<svg/>"},
+                              {"image": "image.png"})
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert sorted(p.name for p in (work / "output").iterdir()) == ["figs", "image.png", "notes.txt"]
+    assert sorted(product["warnings"]) == [
+        "figs is not in the datatype's file list; kept unchecked",
+        "notes.txt is not in the datatype's file list; kept unchecked",
+    ]
+
+
+def test_a_bug_checking_an_extra_file_never_blocks_the_output(tmp_path, monkeypatch):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"psd.png": PNG}, {"image": "image.png"})
+    monkeypatch.setattr(validate, "check_file", lambda *a: 1 / 0)
+    product = validate.run(work, rules)
+    assert product["errors"] == [] and "internal validator error on psd.png" in product["warnings"][0]
+    assert os.path.islink(work / "output" / "psd.png")

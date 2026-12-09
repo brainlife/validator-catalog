@@ -27,9 +27,16 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | bvecs is not 3 rows; bvals and bvecs counts differ; bvals differ from the DWI volume count | warning |
 | SVG, HTML or GIfTI text markers are missing | warning |
 | A directory is empty; a Zarr directory has no `zarr.json`, `.zgroup` or `.zarray` | warning |
+| An App wrote files its datatype does not list (they are kept in the dataset) | warning |
 
 The format of each file comes from its name in the catalog (`dwi.nii.gz` is NIfTI, `channels.tsv`
 is TSV, and so on). Files with unknown extensions are only checked for being present and not empty.
+
+**App outputs written to a folder keep everything in that folder.** brainlife archives only what the
+validator links into `output/`, so files the datatype does not list are linked too, with a warning.
+For `report/html` any `.html` file can be the report (the viewer opens the first one when there is no
+`index.html`), and for `generic/image/png` any `.png` can be the image: when the App's folder holds
+one, the missing `html/` or `image.png` is not an error, and each such file is still checked.
 
 **It never blocks an upload because of its own bug.** Any unexpected exception is reported as a
 warning and the files are still linked into `output/`.

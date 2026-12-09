@@ -45,6 +45,10 @@ MAGIC = {
     "vhdr": [b"Brain Vision", b"BrainVision", b"\xef\xbb\xbfBrain"],
 }
 TEXT_MARKERS = {"svg": b"<svg", "html": b"<html", "gifti": b"<GIFTI"}
+# Datatypes whose files may carry any name of this kind: report/html opens the first .html file when there is no
+# index.html (the datatype's own description), and Apps name their PNGs. A missing required file is no error when the
+# App's output folder holds one of these; each is still checked in its format.
+ANY_NAME = {"report/html": ".html", "generic/image/png": ".png"}
 
 
 def format_for(name, is_dir):
@@ -163,6 +167,15 @@ def _link(config_path, filename):
     os.symlink(os.path.join("..", config_path), dest)
 
 
+def _app_output_dir(config):
+    """The App's output folder when the App writes its output to a folder (subdir), else None."""
+    source = (config.get("_inputs") or [{}])[0]
+    if source.get("subdir") and source.get("task_id"):
+        folder = os.path.join("..", source["task_id"], source["subdir"])
+        return folder if os.path.isdir(folder) else None
+    return None
+
+
 def _consistency(results):
     """Cross-file checks: gradient counts against each other and the DWI volume count."""
     warnings = []
@@ -188,6 +201,9 @@ def run(workdir, rules):
                                          "format": "any"} for k, v in uploaded.items()]
     if not rule:
         product["warnings"].append("datatype has no catalog rules; files were linked without checks")
+    app_dir = _app_output_dir(config)
+    any_suffix = ANY_NAME.get(rule.get("name")) if rule else None
+    any_named = sorted(e for e in os.listdir(app_dir) if e.lower().endswith(any_suffix)) if app_dir and any_suffix else []
     results = {}
     for f in files:
         target = f.get("filename") or f.get("dirname")
@@ -199,6 +215,8 @@ def run(workdir, rules):
         # Keep checking entries that exist, including dangling symlinks.
         if rule and not f.get("required") and not os.path.lexists(uploaded[f["id"]]):
             continue
+        if any_named and not os.path.lexists(uploaded[f["id"]]):
+            continue  # e.g. report.html in place of html/: checked and kept below
         try:
             fmt = f.get("format") or format_for(target, "dirname" in f and "filename" not in f)
             errors, warnings, info = check_file(uploaded[f["id"]], fmt)
@@ -214,6 +232,22 @@ def run(workdir, rules):
         if fid not in known:  # e.g. a file added on brainlife.io after rules.json was generated
             product["warnings"].append(f"{fid} is not in the catalog rules for this datatype; linked unchecked")
             _link(path, os.path.basename(path))
+    # brainlife archives only what is in output/: keep everything else the App wrote to its output folder.
+    for entry in sorted(os.listdir(app_dir)) if app_dir else []:
+        if os.path.lexists(os.path.join("output", entry)):
+            continue
+        path = os.path.join(app_dir, entry)
+        try:
+            if entry in any_named:
+                errors, warnings, _ = check_file(path, format_for(entry, False))
+                product["errors"] += errors
+                product["warnings"] += warnings
+            else:
+                product["warnings"].append(f"{entry} is not in the datatype's file list; kept unchecked")
+        except Exception as e:  # never let a validator bug block an upload
+            product["warnings"].append(f"internal validator error on {entry}: {e!r}")
+            traceback.print_exc()
+        _link(path, entry)
     try:
         product["warnings"] += _consistency(results)
     except Exception as e:
