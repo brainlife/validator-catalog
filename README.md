@@ -17,6 +17,8 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | Check | Result if it fails |
 |---|---|
 | A required file or directory was not uploaded | error |
+| A required file or directory is missing from an App's output, and the App wrote other files | warning (for now) |
+| An App's output folder is empty | error |
 | A file is empty | error |
 | A gzip file is truncated or corrupt (`.nii.gz`, `.mgz`, `.gz`) | error |
 | A NIfTI file has no valid NIfTI-1 or NIfTI-2 header | error |
@@ -37,6 +39,12 @@ validator links into `output/`, so files the datatype does not list are linked t
 For `report/html` any `.html` file can be the report (the viewer opens the first one when there is no
 `index.html`), and for `generic/image/png` any `.png` can be the image: when the App's folder holds
 one, the missing `html/` or `image.png` is not an error, and each such file is still checked.
+
+**A required file missing from an App's output is a warning for now.** These datatypes had no validator
+before this one, so Apps were never held to the datatype's file names; some write loose `.tck` or
+`.jpg` files where the datatype lists a `tcks/` or `images/` folder. Until their developers have been told,
+the output is kept with a warning for each missing file. An empty App output, an uploaded dataset
+missing a required file, and any corrupt or unreadable file are still errors.
 
 **It never blocks an upload because of its own bug.** Any unexpected exception is reported as a
 warning and the files are still linked into `output/`.

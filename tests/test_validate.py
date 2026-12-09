@@ -309,6 +309,7 @@ def _app_output(tmp, datatype, files, config_files):
     work = tmp / "validator"
     work.mkdir()
     config = {fid: f"../task/out_dir/{name}" for fid, name in config_files.items()}
+    config["_app"] = "app"
     config["_inputs"] = [{"id": "out_dir", "subdir": "out_dir", "task_id": "task", "datatype": datatype}]
     config["_outputs"] = [{"id": "out_dir", "subdir": "output", "datatype": datatype}]
     (work / "config.json").write_text(json.dumps(config))
@@ -323,9 +324,11 @@ def test_single_file_html_report_passes_and_is_kept(tmp_path):
     assert (work / "output" / "report.html").read_text().startswith("<html>")
 
 
-def test_html_report_with_no_html_file_is_still_an_error(tmp_path):
+def test_html_report_with_no_html_file_is_kept_with_a_warning(tmp_path):
     work, rules = _app_output(tmp_path, REPORT_HTML, {"notes.txt": "x"}, {"index": "index.html", "html": "html"})
-    assert validate.run(work, rules)["errors"] == ["html: expected a directory"]
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert "required file html (html) is missing from the App's output; the rest was kept" in product["warnings"]
 
 
 def test_png_with_another_name_passes_and_is_kept(tmp_path):
@@ -358,3 +361,47 @@ def test_a_bug_checking_an_extra_file_never_blocks_the_output(tmp_path, monkeypa
     product = validate.run(work, rules)
     assert product["errors"] == [] and "internal validator error on psd.png" in product["warnings"][0]
     assert os.path.islink(work / "output" / "psd.png")
+
+
+# --- required files missing from an App's output ------------------------------
+# Before the catalog these datatypes had no validator, so Apps were never held to the file names (2026-12-09: loose
+# .tck files for neuro/tcks, loose .jpg files for generic/images). A missing required file is a warning for now; an
+# App output folder with nothing in it still fails.
+
+PARC_VOLUME = "5c1a7489f9109beac4a88a1f"
+TCKS = "5dcf0047c4ae28d7f2298f48"
+
+
+def test_app_output_missing_a_required_file_is_kept_with_a_warning(tmp_path):
+    work, rules = _app_output(tmp_path, PARC_VOLUME, {"parc.nii.gz": gzip.compress(nifti1((2, 2, 2)))},
+                              {"parc": "parc.nii.gz", "label": "label.json"})
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert product["warnings"] == ["required file label (label.json) is missing from the App's output; the rest was kept"]
+    assert sorted(p.name for p in (work / "output").iterdir()) == ["parc.nii.gz"]
+
+
+def test_app_output_under_other_names_is_kept_with_warnings(tmp_path):
+    work, rules = _app_output(tmp_path, TCKS, {"OR_lh.tck": "mrtrix tracks\n", "OR_rh.tck": "mrtrix tracks\n"},
+                              {"tcks": "tcks", "tcks_json": "tcks.json"})
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert sorted(p.name for p in (work / "output").iterdir()) == ["OR_lh.tck", "OR_rh.tck"]
+
+
+def test_empty_app_output_is_still_an_error(tmp_path):
+    work, rules = _app_output(tmp_path, PARC_VOLUME, {}, {"parc": "parc.nii.gz", "label": "label.json"})
+    (tmp_path / "task" / "out_dir").mkdir(parents=True)
+    assert sorted(validate.run(work, rules)["errors"]) == ["label.json: expected a file", "parc.nii.gz: expected a file"]
+
+
+def test_app_output_with_a_corrupt_required_file_is_still_an_error(tmp_path):
+    work, rules = _app_output(tmp_path, PARC_VOLUME, {"label.json": "{nope"}, {"parc": "parc.nii.gz", "label": "label.json"})
+    errors = validate.run(work, rules)["errors"]
+    assert len(errors) == 1 and errors[0].startswith("label.json: cannot be read as json")
+
+
+def test_upload_missing_a_required_file_is_still_an_error(tmp_path):
+    work = _upload(tmp_path)
+    (tmp_path / "task" / "upload" / "dwi.bvecs").unlink()
+    assert validate.run(work, RULES)["errors"] == ["dwi.bvecs: expected a file"]

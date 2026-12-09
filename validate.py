@@ -9,7 +9,8 @@ Reads config.json (file id -> uploaded path; _outputs[0] holds the datatype id, 
 checks each file against the datatype's file list (rules.json, generated from the
 brainlife/datatype-catalog repo; formats come from the file names),
 links every file into output/, and writes product.json. Errors fail the upload: a required file
-missing, or a file that is unreadable or not in its format. Everything else is a warning. A bug
+missing (from an App's output, only when the App wrote nothing), or a file that is unreadable or not
+in its format. Everything else is a warning. A bug
 in this script never blocks an upload: it becomes a warning and the files are still linked.
 Python standard library only.
 """
@@ -204,6 +205,12 @@ def run(workdir, rules):
     app_dir = _app_output_dir(config)
     any_suffix = ANY_NAME.get(rule.get("name")) if rule else None
     any_named = sorted(e for e in os.listdir(app_dir) if e.lower().endswith(any_suffix)) if app_dir and any_suffix else []
+    # Before the catalog these datatypes had no validator, so Apps were never held to the file names: a missing
+    # required file is a warning while the App wrote something (anything in its output folder, or for older Apps
+    # without one, one of the datatype's files). An empty output still fails. Uploads have no _app.
+    wrote_something = bool(os.listdir(app_dir)) if app_dir else any(
+        os.path.lexists(uploaded[f["id"]]) for f in files if f["id"] in uploaded)
+    lenient = bool(config.get("_app")) and wrote_something
     results = {}
     for f in files:
         target = f.get("filename") or f.get("dirname")
@@ -217,6 +224,10 @@ def run(workdir, rules):
             continue
         if any_named and not os.path.lexists(uploaded[f["id"]]):
             continue  # e.g. report.html in place of html/: checked and kept below
+        if lenient and not os.path.lexists(uploaded[f["id"]]):
+            product["warnings"].append(f"required file {f['id']} ({target}) is missing from the App's output; "
+                                       "the rest was kept")
+            continue
         try:
             fmt = f.get("format") or format_for(target, "dirname" in f and "filename" not in f)
             errors, warnings, info = check_file(uploaded[f["id"]], fmt)
