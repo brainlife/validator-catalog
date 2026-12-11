@@ -1,0 +1,262 @@
+import json
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import validate
+
+REPORT_HTML = "5e56dc330f7fa604cc3cc291"
+IMAGE_PNG = "59666a40b09297d8d8271dfc"
+PARC_VOLUME = "5c1a7489f9109beac4a88a1f"
+TCKS = "5dcf0047c4ae28d7f2298f48"
+IMAGE_CFG = {"image": "image.png"}
+REPORT_CFG = {"index": "index.html", "html": "html"}
+
+
+def png():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\0\x7f")) + chunk(b"IEND", b""))
+
+
+def write(folder, name, data):
+    path = folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+
+
+def _app_output(tmp, datatype, files, config_files):
+    for name, data in files.items():
+        write(tmp / "task" / "out_dir", name, data)
+    work = tmp / "validator"
+    work.mkdir()
+    config = {fid: f"../task/out_dir/{name}" for fid, name in config_files.items()}
+    config["_app"] = "app"
+    config["_inputs"] = [{"id": "out_dir", "subdir": "out_dir", "task_id": "task", "datatype": datatype}]
+    config["_outputs"] = [{"id": "out_dir", "subdir": "output", "datatype": datatype}]
+    (work / "config.json").write_text(json.dumps(config))
+    return work, json.loads((ROOT / "rules.json").read_text())
+
+
+
+def set_config(work, update):
+    config = json.loads((work / "config.json").read_text())
+    update(config)
+    (work / "config.json").write_text(json.dumps(config))
+
+
+def batch_options(enabled=True):
+    return {"materialize_output": enabled, "producer_output": {"task_id": "task", "subdir": "out_dir"},
+            "producer_staged": True}
+
+
+def test_standalone_report_normalizes_index_and_preserves_relative_assets(tmp_path):
+    html = "<!doctype html><html><img src='assets/plot.png'></html>"
+    work, rules = _app_output(tmp_path, REPORT_HTML, {"report.html": html, "assets/plot.png": png()}, REPORT_CFG)
+    assert not validate.run(work, rules)["errors"]
+    assert (work / "output/index.html").read_text() == html
+    assert (work / "output/report.html").read_text() == html
+    assert (work / "output/assets/plot.png").read_bytes() == png()
+    assert not (work / "output/html").exists()
+
+
+def test_canonical_report_layout_keeps_index_and_nested_assets(tmp_path):
+    work, rules = _app_output(tmp_path, REPORT_HTML, {"index.html": "<div>QC</div>", "html/log.txt": "QC"}, REPORT_CFG)
+    product = validate.run(work, rules)
+    assert not product["errors"]
+    assert (work / "output/index.html").read_text() == "<div>QC</div>"
+    assert (work / "output/html/log.txt").read_text() == "QC"
+
+
+def test_nested_report_keeps_original_asset_base(tmp_path):
+    work, rules = _app_output(tmp_path, REPORT_HTML, {"html/index.html": "<html><img src='qc.png'>",
+                                                        "html/qc.png": png()}, REPORT_CFG)
+    assert not validate.run(work, rules)["errors"]
+    assert not (work / "output/index.html").exists()
+    assert (work / "output/html/index.html").read_text().endswith("src='qc.png'>")
+    assert (work / "output/html/qc.png").is_file()
+
+
+@pytest.mark.parametrize("files", [{"readme.txt": "no HTML"}, {"html/style.css": "*{}"},
+                                   {"wrong.html": "plain text"}, {"fake.html": "<!-- <html> -->"},
+                                   {"one.html": "<html></html>", "two.html": "<html></html>"}])
+def test_invalid_or_ambiguous_report_does_not_replace_entry(tmp_path, files):
+    work, rules = _app_output(tmp_path, REPORT_HTML, files, REPORT_CFG)
+    assert validate.run(work, rules)["errors"]
+    assert not (work / "output/index.html").exists()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_png_alias_and_original_filename_survive_publication(tmp_path, batch):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"psd.png": png(), "notes.txt": "extra",
+                                                    "figs/plot.svg": "<svg/>"}, IMAGE_CFG)
+    set_config(work, lambda c: c.update(_catalog_batch=batch_options(batch)))
+    assert not validate.run(work, rules)["errors"]
+    output = work / "output"
+    assert (output / "image.png").samefile(output / "psd.png")
+    assert (output / "image.png").is_symlink() == (not batch)
+    assert (output / "figs").is_symlink() == (not batch)
+    if batch:
+        assert not any(p.is_symlink() for p in output.rglob("*"))
+        (tmp_path / "task").rename(tmp_path / "removed-producer")
+    assert (output / "image.png").read_bytes() == png()
+    assert (output / "figs/plot.svg").read_text() == "<svg/>"
+    assert (output / "notes.txt").read_text() == "extra"
+
+
+@pytest.mark.parametrize("bad", [b"not png", b"\x89PNG\r\n\x1a\ntruncated", png()[:-1]])
+def test_invalid_alternate_png_kept_but_not_accepted(tmp_path, bad):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"wrong.png": bad}, IMAGE_CFG)
+    assert validate.run(work, rules)["errors"]
+    assert not (work / "output/image.png").exists()
+    assert (work / "output/wrong.png").read_bytes() == bad
+
+
+def test_png_requires_unambiguous_alternative_and_prefers_canonical(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"a.png": png(), "b.png": "bad"}, IMAGE_CFG)
+    assert any("Multiple .png" in e for e in validate.run(work, rules)["errors"])
+    write(tmp_path / "task/out_dir", "image.png", png())
+    assert not validate.run(work, rules)["errors"]
+    assert (work / "output/b.png").read_text() == "bad"
+
+
+def test_canonical_fields_are_required_and_notes_do_not_supply_typed_data(tmp_path):
+    work, rules = _app_output(tmp_path, PARC_VOLUME, {"notes.txt": "not a parcellation"},
+                              {"parc": "parc.nii.gz", "label": "label.json"})
+    product = validate.run(work, rules)
+    assert sorted(product["errors"]) == ["label.json: expected a file", "parc.nii.gz: expected a file"]
+    assert (work / "output/notes.txt").read_text() == "not a parcellation"
+
+
+def test_corrupt_canonical_file_is_still_an_error(tmp_path):
+    work, rules = _app_output(tmp_path, PARC_VOLUME, {"label.json": "{bad"},
+                              {"parc": "parc.nii.gz", "label": "label.json"})
+    assert any("cannot be read as json" in e for e in validate.run(work, rules)["errors"])
+
+
+@pytest.mark.parametrize("datatype,files,roles", [
+    (TCKS, {"a.tck": "mrtrix tracks"}, {"tcks_json": "tcks.json", "tcks": "tcks"}),
+    ("5967b799b09297d8d831709e", {"a.jpg": "loose"}, {"images_json": "images.json", "images": "images"}),
+])
+def test_collection_needs_declared_layout_and_manifest(tmp_path, datatype, files, roles):
+    work, rules = _app_output(tmp_path, datatype, files, roles)
+    product = validate.run(work, rules)
+    assert len(product["errors"]) == 2
+    assert sorted(p.name for p in (work / "output").iterdir()) == sorted(files)
+
+
+def test_empty_optional_only_app_output_fails(tmp_path):
+    rules = json.loads((ROOT / "rules.json").read_text())
+    pet = next(key for key, rule in rules.items() if rule["name"] == "neuro/pet")
+    roles = {f["id"]: f["filename"] for f in rules[pet]["files"]}
+    work, rules = _app_output(tmp_path, pet, {"notes.txt": "no PET data"}, roles)
+    assert validate.run(work, rules)["errors"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_real_finalize_upload_envelope_keeps_only_configured_files(tmp_path, batch):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"alt.png": png(), "unrelated.txt": "extra"}, IMAGE_CFG)
+    # Warehouse finalize-upload has provenance and a subdir, but has no _app.
+    def as_upload(config):
+        del config["_app"]
+        config["_catalog_batch"] = {"materialize_output": batch}
+        config["_inputs"] = [{"id": "upload", "task_id": "task", "subdir": "upload"}]
+        config["image"] = "../task/upload/image.png"
+    (tmp_path / "task/out_dir").rename(tmp_path / "task/upload")
+    set_config(work, as_upload)
+    assert any("image.png: expected a file" in e for e in validate.run(work, rules)["errors"])
+    assert not (work / "output/alt.png").exists()
+    write(tmp_path / "task/upload", "image.png", png())
+    assert not validate.run(work, rules)["errors"]
+    assert sorted(p.name for p in (work / "output").iterdir()) == ["image.png"]
+
+
+def test_many_companions_get_a_bounded_summary(tmp_path):
+    files = {f"qc-{i:04}.txt": "x" for i in range(120)}
+    files["image.png"] = png()
+    work, rules = _app_output(tmp_path, IMAGE_PNG, files, IMAGE_CFG)
+    result = validate.run(work, rules)
+    assert not result["errors"]
+    assert len(result["warnings"]) == 1
+    assert "120" in result["warnings"][0] and len(result["warnings"][0]) < 512
+    assert len(list((work / "output").iterdir())) == 121
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_retry_replaces_old_entries_and_preserves_producer(tmp_path, batch):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"old.png": png(), "stale.txt": "stale"}, IMAGE_CFG)
+    set_config(work, lambda c: c.update(_catalog_batch=batch_options(batch)))
+    validate.run(work, rules)
+    producer = tmp_path / "task/out_dir"
+    (producer / "old.png").rename(producer / "new.png")
+    (producer / "stale.txt").unlink()
+    assert not validate.run(work, rules)["errors"]
+    assert sorted(p.name for p in (work / "output").iterdir()) == ["image.png", "new.png"]
+    assert (producer / "new.png").read_bytes() == png()
+
+
+def test_batch_only_publishes_declared_tree_and_rejects_cycles(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"image.png": png()}, IMAGE_CFG)
+    source = tmp_path / "task/out_dir"
+    (tmp_path / "unrelated.txt").write_text("unrelated")
+    (source / "outside.txt").symlink_to(tmp_path / "unrelated.txt")
+    (source / "self").symlink_to(source)
+    set_config(work, lambda c: c.update(_catalog_batch=batch_options()))
+    product = validate.run(work, rules)
+    assert any("leaves the declared inputs" in e for e in product["errors"])
+    assert any("cyclic directory link" in e for e in product["errors"])
+    assert not (work / "output/outside.txt").exists()
+
+@pytest.mark.parametrize("options", [
+    {"materialize_output": True},
+    {"materialize_output": True, "producer_output": {"task_id": "task", "subdir": "out_dir"}},
+    {"materialize_output": True, "producer_output": {"task_id": "wrong", "subdir": "out_dir"},
+     "producer_staged": True},
+])
+def test_unconfirmed_batch_tree_is_not_published(tmp_path, options):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"image.png": png(), "plot.txt": "partially staged"}, IMAGE_CFG)
+    set_config(work, lambda c: c.update(_catalog_batch=options))
+    result = validate.run(work, rules)
+    assert len(result["errors"]) == 1 and "AWS Batch" in result["errors"][0]
+    assert not (work / "output").exists()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_conflicting_destinations_never_overwrite_either_input(tmp_path, batch):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"image.png": png(), "sub/image.png": b"another file"}, IMAGE_CFG)
+    set_config(work, lambda c: c.update(another="../task/out_dir/sub/image.png", _catalog_batch=batch_options(batch)))
+    result = validate.run(work, rules)
+    assert any("multiple sources" in e for e in result["errors"])
+    assert (tmp_path / "task/out_dir/image.png").read_bytes() == png()
+    assert (tmp_path / "task/out_dir/sub/image.png").read_bytes() == b"another file"
+    assert (work / "output/image.png").read_bytes() == png()
+
+
+def test_batch_normalizes_producer_subdir_and_allows_legacy_root_mappings(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"image.png": png()}, IMAGE_CFG)
+    def staged(config):
+        config["_catalog_batch"] = batch_options()
+        config["_inputs"][0]["subdir"] = "./out_dir//"
+    set_config(work, staged)
+    assert not validate.run(work, rules)["errors"]
+    def legacy(config):
+        config["_inputs"][0]["subdir"] = "./"
+        config["_catalog_batch"] = {"materialize_output": True}
+    set_config(work, legacy)
+    assert not validate.run(work, rules)["errors"]
+    assert not (work / "output/image.png").is_symlink()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_canonical_report_directory_cannot_link_its_own_ancestor(tmp_path, batch):
+    work, rules = _app_output(tmp_path, REPORT_HTML, {"index.html": "<html>QC</html>"}, REPORT_CFG)
+    (tmp_path / "task/out_dir/html").symlink_to(tmp_path / "task/out_dir")
+    set_config(work, lambda c: c.update(_catalog_batch=batch_options(batch)))
+    assert any("cyclic directory" in e for e in validate.run(work, rules)["errors"])
+    assert not (work / "output/html").exists()

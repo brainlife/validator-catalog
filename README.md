@@ -17,6 +17,8 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | Check | Result if it fails |
 |---|---|
 | A required file or directory was not uploaded | error |
+| A required role is missing from an App output | error |
+| An App output has no data for its datatype, including one with all-optional fields | error |
 | A file is empty | error |
 | A gzip file is truncated or corrupt (`.nii.gz`, `.mgz`, `.gz`) | error |
 | A NIfTI file has no valid NIfTI-1 or NIfTI-2 header | error |
@@ -27,12 +29,39 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | bvecs is not 3 rows; bvals and bvecs counts differ; bvals differ from the DWI volume count | warning |
 | SVG, HTML or GIfTI text markers are missing | warning |
 | A directory is empty; a Zarr directory has no `zarr.json`, `.zgroup` or `.zarray` | warning |
+| An App wrote files its datatype does not list (they are kept in the dataset) | warning |
 
 The format of each file comes from its name in the catalog (`dwi.nii.gz` is NIfTI, `channels.tsv`
 is TSV, and so on). Files with unknown extensions are only checked for being present and not empty.
 
-**It never blocks an upload because of its own bug.** Any unexpected exception is reported as a
-warning and the files are still linked into `output/`.
+### App output folders
+
+For an App with a dedicated output folder, the validator preserves the source names and subdirectories
+beside the datatype's canonical files. A single warning summarizes additional entries. Direct uploads
+and older Apps without a dedicated output folder continue to use only the configured file mappings.
+
+- A `generic/image/png` App with no `image.png` can supply one other root-level PNG. Its PNG chunks,
+  checksums and image dimensions are checked before it is exposed as `image.png`. Multiple candidates
+  require the App to identify its image by the canonical name.
+- A `report/html` App can supply one root-level HTML document when `index.html` is absent.
+  It becomes `index.html` and retains its original filename; relative links continue to resolve beside
+  it. A root report identified by an HTML document marker can be self-contained or use loose assets,
+  so a separate `html/` directory is optional for this layout. Existing nested reports stay in `html/`
+  with their original asset paths. An assets-only folder without a report is an error.
+- Required components of other datatypes must be present. In particular, loose image or tract files
+  do not replace a collection's manifest and data folder. A parcellation image still needs its
+  label mapping.
+
+Batch runners that explicitly set `_catalog_batch.materialize_output` to `true` receive regular
+output files and directories, including companion assets and canonical aliases. This supports S3
+uploads that skip symlinks. Other runners retain symlinked outputs. Each run replaces the validator's
+output tree, leaving the producer files intact. For an App output folder, the Batch scheduler sends its
+producer ID and subdirectory and the runner confirms full staging before invoking the validator.
+A marked job with a missing or mismatched descriptor or staging confirmation fails explicitly.
+Deploy the corresponding scheduler and runner support together before enabling this Batch path.
+
+Unexpected exceptions in individual format checks are recorded as warnings. A failure to stage or
+publish a required output prevents successful archiving.
 
 Metadata, tags and datatype tags given at upload are passed through unchanged.
 
