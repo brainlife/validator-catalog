@@ -9,8 +9,7 @@ Reads config.json (file id -> uploaded path; _outputs[0] holds the datatype id, 
 checks each file against the datatype's file list (rules.json, generated from the
 brainlife/datatype-catalog repo; formats come from the file names),
 links every file into output/, and writes product.json. Errors fail the upload: a required file
-missing (from an App's output, only when the App wrote nothing), or a file that is unreadable or not
-in its format. Everything else is a warning. A bug
+missing, or a file that is unreadable or not in its format. A bug
 in this script never blocks an upload: it becomes a warning and the files are still linked.
 Python standard library only.
 """
@@ -24,6 +23,9 @@ import struct
 import sys
 import traceback
 import zlib
+
+from app_layout import batch_staging_error, contains_file, output_folder, resolve_entry
+from output_files import publish
 
 HERE = pathlib.Path(__file__).resolve().parent
 CHUNK = 1 << 20
@@ -46,10 +48,6 @@ MAGIC = {
     "vhdr": [b"Brain Vision", b"BrainVision", b"\xef\xbb\xbfBrain"],
 }
 TEXT_MARKERS = {"svg": b"<svg", "html": b"<html", "gifti": b"<GIFTI"}
-# Datatypes whose files may carry any name of this kind: report/html opens the first .html file when there is no
-# index.html (the datatype's own description), and Apps name their PNGs. A missing required file is no error when the
-# App's output folder holds one of these; each is still checked in its format.
-ANY_NAME = {"report/html": ".html", "generic/image/png": ".png"}
 
 
 def format_for(name, is_dir):
@@ -155,28 +153,6 @@ def check_file(path, fmt):
     return errors, warnings, info
 
 
-def _link(config_path, filename):
-    os.makedirs("output", exist_ok=True)
-    filename = os.path.normpath(filename)
-    if filename == ".":  # the datatype is the whole upload directory (raw, neuro/dtiinit)
-        for entry in os.listdir(config_path):
-            _link(os.path.join(config_path, entry), entry)
-        return
-    dest = os.path.join("output", filename)
-    if os.path.lexists(dest):
-        os.remove(dest)
-    os.symlink(os.path.join("..", config_path), dest)
-
-
-def _app_output_dir(config):
-    """The App's output folder when the App writes its output to a folder (subdir), else None."""
-    source = (config.get("_inputs") or [{}])[0]
-    if source.get("subdir") and source.get("task_id"):
-        folder = os.path.join("..", source["task_id"], source["subdir"])
-        return folder if os.path.isdir(folder) else None
-    return None
-
-
 def _consistency(results):
     """Cross-file checks: gradient counts against each other and the DWI volume count."""
     warnings = []
@@ -193,27 +169,56 @@ def run(workdir, rules):
     workdir = pathlib.Path(workdir)
     os.chdir(workdir)
     config = json.loads(pathlib.Path("config.json").read_text())
+    app_dir = output_folder(config)
+    # The runner places the producer tree under ../task/subdir. Older mappings and
+    # direct uploads grant access only to the paths explicitly named in config.
+    opts = config.get("_catalog_batch")
+    allowed = []
+    if isinstance(opts, dict) and opts.get("materialize_output") is True:
+        if app_dir:
+            allowed = [app_dir.resolve()]
+        else:
+            allowed = [pathlib.Path(value).resolve() for key, value in config.items()
+                       if not key.startswith("_") and isinstance(value, str)]
+    product = publish(config, allowed, lambda writer: _validate(config, rules, app_dir, writer))
+    pathlib.Path("product.json").write_text(json.dumps(product, indent=1))
+    return product
+
+
+def _validate(config, rules, app_dir, writer):
     out = (config.get("_outputs") or [{}])[0]
     product = {"errors": [], "warnings": [], "meta": out.get("meta", {}), "tags": out.get("tags", []),
                "datatype_tags": out.get("datatype_tags", []), "brainlife": []}
+    staging_error = batch_staging_error(config, app_dir)
+    if staging_error:
+        product["errors"].append(staging_error)
+        return product
     rule = rules.get(out.get("datatype", ""))
     uploaded = {k: v for k, v in config.items() if not k.startswith("_") and isinstance(v, str)}
     files = rule["files"] if rule else [{"id": k, "filename": os.path.basename(v), "required": False,
                                          "format": "any"} for k, v in uploaded.items()]
     if not rule:
         product["warnings"].append("datatype has no catalog rules; files were linked without checks")
-    app_dir = _app_output_dir(config)
-    any_suffix = ANY_NAME.get(rule.get("name")) if rule else None
-    any_named = sorted(e for e in os.listdir(app_dir) if e.lower().endswith(any_suffix)) if app_dir and any_suffix else []
-    # Before the catalog these datatypes had no validator, so Apps were never held to the file names: a missing
-    # required file is a warning while the App wrote something (anything in its output folder, or for older Apps
-    # without one, one of the datatype's files). An empty output still fails. Uploads have no _app.
-    wrote_something = bool(os.listdir(app_dir)) if app_dir else any(
-        os.path.lexists(uploaded[f["id"]]) for f in files if f["id"] in uploaded)
-    lenient = bool(config.get("_app")) and wrote_something
+    root_report = False
+    if app_dir and rule:
+        try:
+            root_report = resolve_entry(app_dir, rule["name"], uploaded, product["errors"])
+        except (ValueError, OSError, RuntimeError) as exc:
+            product["errors"].append(f"Cannot inspect App output: {exc}")
+
+    def add(path, target):
+        try:
+            writer.add(path, target)
+        except (ValueError, OSError, RuntimeError) as exc:
+            if not writer.materialize and not isinstance(exc, ValueError):
+                raise
+            product["errors"].append(f"Cannot publish {target}: {exc}")
+
     results = {}
     for f in files:
         target = f.get("filename") or f.get("dirname")
+        if root_report and f["id"] == "html" and not os.path.lexists(uploaded.get("html", "")):
+            continue  # A root report may be self-contained or reference loose sibling assets.
         if f["id"] not in uploaded:
             if f.get("required"):
                 product["errors"].append(f"required file {f['id']} ({target}) was not uploaded")
@@ -221,12 +226,6 @@ def run(workdir, rules):
         # App tasks configure every datatype path, including absent optional outputs.
         # Keep checking entries that exist, including dangling symlinks.
         if rule and not f.get("required") and not os.path.lexists(uploaded[f["id"]]):
-            continue
-        if any_named and not os.path.lexists(uploaded[f["id"]]):
-            continue  # e.g. report.html in place of html/: checked and kept below
-        if lenient and not os.path.lexists(uploaded[f["id"]]):
-            product["warnings"].append(f"required file {f['id']} ({target}) is missing from the App's output; "
-                                       "the rest was kept")
             continue
         try:
             fmt = f.get("format") or format_for(target, "dirname" in f and "filename" not in f)
@@ -237,33 +236,45 @@ def run(workdir, rules):
         except Exception as e:  # never let a validator bug block an upload
             product["warnings"].append(f"internal validator error on {f['id']}: {e!r}")
             traceback.print_exc()
-        _link(uploaded[f["id"]], target)
+        if not app_dir or os.path.lexists(uploaded[f["id"]]):
+            add(uploaded[f["id"]], target)
     known = {f["id"] for f in files}
     for fid, path in uploaded.items():
         if fid not in known:  # e.g. a file added on brainlife.io after rules.json was generated
             product["warnings"].append(f"{fid} is not in the catalog rules for this datatype; linked unchecked")
-            _link(path, os.path.basename(path))
-    # brainlife archives only what is in output/: keep everything else the App wrote to its output folder.
-    for entry in sorted(os.listdir(app_dir)) if app_dir else []:
-        if os.path.lexists(os.path.join("output", entry)):
-            continue
-        path = os.path.join(app_dir, entry)
-        try:
-            if entry in any_named:
-                errors, warnings, _ = check_file(path, format_for(entry, False))
-                product["errors"] += errors
-                product["warnings"] += warnings
-            else:
-                product["warnings"].append(f"{entry} is not in the datatype's file list; kept unchecked")
-        except Exception as e:  # never let a validator bug block an upload
-            product["warnings"].append(f"internal validator error on {entry}: {e!r}")
-            traceback.print_exc()
-        _link(path, entry)
+            add(path, os.path.basename(path))
+    if app_dir:
+        if not product["errors"]:
+            paths = [pathlib.Path(uploaded[f["id"]]) for f in files if f["id"] in uploaded]
+            try:
+                if files:
+                    has_data = any(p.is_file() and p.stat().st_size or
+                                   p.is_dir() and contains_file(p, lambda x: x.stat().st_size > 0) for p in paths)
+                else:
+                    has_data = contains_file(app_dir, lambda p: p.stat().st_size > 0)
+                if not has_data:
+                    product["errors"].append("App output contains no data for this datatype")
+            except OSError as exc:
+                product["errors"].append(f"Cannot inspect App output: {exc}")
+        # Preserve loose assets beside the entrypoint, including unrecognized extensions.
+        # Bound warnings independently of the number of files in large collections.
+        extras = 0
+        examples = []
+        for entry in app_dir.iterdir():
+            if pathlib.Path(entry.name) in writer.sources:
+                continue
+            add(str(entry), entry.name)
+            if pathlib.Path(entry.name) not in writer.sources:
+                continue
+            extras += 1
+            if len(examples) < 5:
+                examples.append(entry.name[:80])
+        if extras:
+            product["warnings"].append(f"Kept {extras} additional App output entries: " + ", ".join(examples))
     try:
         product["warnings"] += _consistency(results)
     except Exception as e:
         product["warnings"].append(f"internal validator error in cross-file checks: {e!r}")
-    pathlib.Path("product.json").write_text(json.dumps(product, indent=1))
     return product
 
 

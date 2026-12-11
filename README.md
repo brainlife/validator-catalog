@@ -17,8 +17,8 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | Check | Result if it fails |
 |---|---|
 | A required file or directory was not uploaded | error |
-| A required file or directory is missing from an App's output, and the App wrote other files | warning (for now) |
-| An App's output folder is empty | error |
+| A required role is missing from an App output | error |
+| An App output has no data for its datatype, including one with all-optional fields | error |
 | A file is empty | error |
 | A gzip file is truncated or corrupt (`.nii.gz`, `.mgz`, `.gz`) | error |
 | A NIfTI file has no valid NIfTI-1 or NIfTI-2 header | error |
@@ -34,20 +34,34 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 The format of each file comes from its name in the catalog (`dwi.nii.gz` is NIfTI, `channels.tsv`
 is TSV, and so on). Files with unknown extensions are only checked for being present and not empty.
 
-**App outputs written to a folder keep everything in that folder.** brainlife archives only what the
-validator links into `output/`, so files the datatype does not list are linked too, with a warning.
-For `report/html` any `.html` file can be the report (the viewer opens the first one when there is no
-`index.html`), and for `generic/image/png` any `.png` can be the image: when the App's folder holds
-one, the missing `html/` or `image.png` is not an error, and each such file is still checked.
+### App output folders
 
-**A required file missing from an App's output is a warning for now.** These datatypes had no validator
-before this one, so Apps were never held to the datatype's file names; some write loose `.tck` or
-`.jpg` files where the datatype lists a `tcks/` or `images/` folder. Until their developers have been told,
-the output is kept with a warning for each missing file. An empty App output, an uploaded dataset
-missing a required file, and any corrupt or unreadable file are still errors.
+For an App with a dedicated output folder, the validator preserves the source names and subdirectories
+beside the datatype's canonical files. A single warning summarizes additional entries. Direct uploads
+and older Apps without a dedicated output folder continue to use only the configured file mappings.
 
-**It never blocks an upload because of its own bug.** Any unexpected exception is reported as a
-warning and the files are still linked into `output/`.
+- A `generic/image/png` App with no `image.png` can supply one other root-level PNG. Its PNG chunks,
+  checksums and image dimensions are checked before it is exposed as `image.png`. Multiple candidates
+  require the App to identify its image by the canonical name.
+- A `report/html` App can supply one root-level HTML document when `index.html` is absent.
+  It becomes `index.html` and retains its original filename; relative links continue to resolve beside
+  it. A root report identified by an HTML document marker can be self-contained or use loose assets,
+  so a separate `html/` directory is optional for this layout. Existing nested reports stay in `html/`
+  with their original asset paths. An assets-only folder without a report is an error.
+- Required components of other datatypes must be present. In particular, loose image or tract files
+  do not replace a collection's manifest and data folder. A parcellation image still needs its
+  label mapping.
+
+Batch runners that explicitly set `_catalog_batch.materialize_output` to `true` receive regular
+output files and directories, including companion assets and canonical aliases. This supports S3
+uploads that skip symlinks. Other runners retain symlinked outputs. Each run replaces the validator's
+output tree, leaving the producer files intact. For an App output folder, the Batch scheduler sends its
+producer ID and subdirectory and the runner confirms full staging before invoking the validator.
+A marked job with a missing or mismatched descriptor or staging confirmation fails explicitly.
+Deploy the corresponding scheduler and runner support together before enabling this Batch path.
+
+Unexpected exceptions in individual format checks are recorded as warnings. A failure to stage or
+publish a required output prevents successful archiving.
 
 Metadata, tags and datatype tags given at upload are passed through unchanged.
 
