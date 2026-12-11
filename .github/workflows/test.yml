@@ -8,6 +8,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest
+      - run: pip install pytest nibabel numpy Pillow
       - run: pytest -q tests
       - run: python -c "import json; r = json.load(open('rules.json')); assert len(r) > 100, len(r)"

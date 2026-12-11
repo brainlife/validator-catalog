@@ -6,3 +6,22 @@
 # brainlife runs this in the validator task directory (config.json is here).
 set -e
 singularity exec -e docker://python:3.12-slim "$(dirname "$0")/validate.py"
+
+# Only image outputs need a second runtime. Validation has already linked the files
+# and written its product, which stays usable even if this optional runtime fails.
+shopt -s nocasematch
+for candidate in output/*; do
+    case "$candidate" in
+        *.nii|*.nii.gz|*.mgh|*.mgz|*.png|*.jpg|*.jpeg|output/images)
+            [[ -e "$candidate" ]] || continue
+            app_dir=$(dirname "$0")
+            if ! singularity exec -e docker://brainlife/dipy@sha256:c8995b74bc8d5389f770a31f39ab38815063e83940ac6f2390856601c950e143 \
+                python3 "$app_dir/preview.py" --rules "$app_dir/rules.json"; then
+                echo "WARNING: image preview runtime failed; see the validator log for details." >&2
+                singularity exec -e docker://python:3.12-slim python3 "$app_dir/preview.py" --runtime-failed ||
+                    echo "WARNING: could not append the preview warning to product.json." >&2
+            fi
+            break
+            ;;
+    esac
+done
