@@ -128,6 +128,28 @@ def test_generic_images_only_render_output_and_one_declared_directory(tmp_path):
     assert not result["warnings"]
 
 
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["symlink", "hardlink"])
+def test_generic_png_canonical_alias_has_one_preview_and_distinct_images_keep_their_slots(tmp_path, link):
+    out = tmp_path / "output"
+    out.mkdir()
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    original = producer / "app-psd.png"
+    Image.new("RGB", (10, 10), "red").save(original)
+    link(original, out / "app-psd.png")
+    link(original, out / "image.png")
+    for name in ("distinct.png", "extra.png"):
+        # Equal content at a different path can still be an intentionally distinct output.
+        (out / name).write_bytes(original.read_bytes())
+    (tmp_path / "config.json").write_text(json.dumps({"image": "producer/app-psd.png", "_outputs": [{"datatype": "png"}]}))
+    (tmp_path / "product.json").write_text('{"brainlife": [], "errors": [], "warnings": []}')
+    (tmp_path / "rules.json").write_text(json.dumps({"png": {"name": "generic/image/png",
+        "files": [{"id": "image", "filename": "image.png", "required": True}]}}))
+    result = render(tmp_path)
+    assert [entry["name"] for entry in result["brainlife"]] == ["image.png", "distinct.png", "extra.png"]
+    assert not any("limited" in entry["desc"] for entry in result["brainlife"])
+
+
 def test_oversize_malformed_missing_and_nonvisual_entries(tmp_path, monkeypatch):
     data = np.zeros((4, 5, 6), dtype=np.int16)
     work = setup_task(tmp_path, "volume.nii.gz", data)
