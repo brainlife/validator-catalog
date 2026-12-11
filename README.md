@@ -74,10 +74,34 @@ cat product.json
 ## Tests
 
 ```
-pip install pytest
+pip install pytest nibabel numpy Pillow
 pytest -q tests
 ```
 
 ## Design
 
 Kept with the brainlife.io datatype catalog (`docs/superpowers/specs/2026-11-25-catalog-validator-design.md`).
+
+## Image previews
+
+For catalog-declared NIfTI, MGH and MGZ images, the validator embeds a labeled PNG
+of three native voxel slices in `product.json`'s `brainlife` array. The preview
+reorders and flips the voxel axes to their nearest anatomical directions and
+preserves the pixel aspect ratio. Each view uses the slice with the most finite,
+nonzero voxels, with ties resolved toward the center. Four-dimensional images
+use their first volume. Grayscale is scaled to the displayed slices; parcellation
+label colors are illustrative and may repeat. PNG and JPEG inputs receive
+thumbnails. For `generic/image/png` and `generic/images`, previews can also use
+alternate image names in the primary output and files directly under `images/`.
+
+At most three files get a preview, in catalog order then filename order. Each PNG
+is at most 64 KiB. The renderer omits previews as necessary to keep the complete
+product below Amaretti's 1 MiB limit. It skips oversized inputs (32 million voxels
+per first volume, 2,048 voxels per axis, or 16 million raster pixels), unsupported
+image types and unreadable images, and reports a warning. Existing validation
+errors, tags, metadata, product items and primary files are preserved.
+
+The optional rendering phase runs with NumPy, NiBabel and Pillow from the pinned
+Brainlife DIPY 1.1.1 image. To run it after validation locally, install those
+packages and run `python /path/to/validator-catalog/preview.py --rules /path/to/validator-catalog/rules.json`
+in the task directory.
