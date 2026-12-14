@@ -134,8 +134,11 @@ def resolve_entry(folder, datatype, uploaded, errors):
             return False  # Keep normal catalog validation for canonical inputs.
         candidate = configured
     else:
-        candidates = [p for p in folder.iterdir() if p.name.lower().endswith(suffix) and p.is_file()]
-        if len(candidates) > 1:
+        # Several PNGs are fine (an App with several figures): the first by file name, the order the previews
+        # use, is the image and every PNG is kept. Several HTML files leave the report ambiguous.
+        candidates = sorted((p for p in folder.iterdir() if p.name.lower().endswith(suffix) and p.is_file()),
+                            key=lambda p: p.name)
+        if len(candidates) > 1 and datatype == "report/html":
             errors.append(f"Multiple {suffix} files could be the entry; provide {standard}")
             return False
         if not candidates:
