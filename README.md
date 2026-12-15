@@ -40,9 +40,9 @@ For an App with a dedicated output folder, the validator preserves the source na
 beside the datatype's canonical files. A single warning summarizes additional entries. Direct uploads
 and older Apps without a dedicated output folder continue to use only the configured file mappings.
 
-- A `generic/image/png` App with no `image.png` can supply one other root-level PNG. Its PNG chunks,
-  checksums and image dimensions are checked before it is exposed as `image.png`. Multiple candidates
-  require the App to identify its image by the canonical name.
+- A `generic/image/png` App with no `image.png` can supply other root-level PNGs under any names. The
+  first by file name, the order the previews use, has its PNG chunks, checksums and image dimensions
+  checked before it is exposed as `image.png`; every PNG keeps its own name.
 - A `report/html` App can supply one root-level HTML document when `index.html` is absent.
   It becomes `index.html` and retains its original filename; relative links continue to resolve beside
   it. A root report identified by an HTML document marker can be self-contained or use loose assets,

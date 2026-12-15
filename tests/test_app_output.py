@@ -121,10 +121,17 @@ def test_invalid_alternate_png_kept_but_not_accepted(tmp_path, bad):
     assert (work / "output/wrong.png").read_bytes() == bad
 
 
-def test_png_requires_unambiguous_alternative_and_prefers_canonical(tmp_path):
-    work, rules = _app_output(tmp_path, IMAGE_PNG, {"a.png": png(), "b.png": "bad"}, IMAGE_CFG)
-    assert any("Multiple .png" in e for e in validate.run(work, rules)["errors"])
-    write(tmp_path / "task/out_dir", "image.png", png())
+def test_several_pngs_use_the_first_by_name_and_all_are_kept(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"psd.png": png(), "filter_response.png": png()}, IMAGE_CFG)
+    assert not validate.run(work, rules)["errors"]
+    output = work / "output"
+    assert (output / "image.png").samefile(output / "filter_response.png")
+    assert (output / "psd.png").read_bytes() == png()
+    assert not (output / "image.png").samefile(output / "psd.png")
+
+
+def test_png_prefers_canonical_image_png_over_other_pngs(tmp_path):
+    work, rules = _app_output(tmp_path, IMAGE_PNG, {"image.png": png(), "a.png": png(), "b.png": "bad"}, IMAGE_CFG)
     assert not validate.run(work, rules)["errors"]
     assert (work / "output/b.png").read_text() == "bad"
 
