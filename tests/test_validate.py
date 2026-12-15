@@ -116,10 +116,64 @@ def test_valid_upload_links_files_and_passes_metadata(tmp_path):
     work = _upload(tmp_path)
     product = validate.run(work, RULES)
     assert product["errors"] == []
+    assert product["secondary"] is False
     assert product["meta"] == {"subject": "01"} and product["datatype_tags"] == ["single_shell"]
     assert os.path.islink(work / "output" / "dwi.nii.gz")
     assert (work / "output" / "dwi.bvals").read_text() == "0 1000 1000"
     assert json.loads((work / "product.json").read_text()) == product
+
+
+@pytest.mark.parametrize("kind", ["preview", "empty", "file", "dangling_symlink"])
+def test_rerun_with_secondary_path_clears_previous_declaration(tmp_path, kind):
+    work = _upload(tmp_path)
+    assert validate.run(work, RULES)["secondary"] is False
+    secondary = work / "secondary"
+    if kind == "preview":
+        write(secondary, "qa/preview.png", b"preview")
+    elif kind == "empty":
+        secondary.mkdir()
+    elif kind == "file":
+        secondary.write_text("unexpected file")
+    else:
+        secondary.symlink_to("missing")
+
+    product = validate.run(work, RULES)
+    assert product["errors"] == []
+    assert "secondary" not in json.loads((work / "product.json").read_text())
+    if kind == "preview":
+        assert (secondary / "qa/preview.png").read_bytes() == b"preview"
+
+
+def test_unreadable_secondary_path_leaves_archive_decision_to_warehouse(tmp_path, monkeypatch):
+    work = _upload(tmp_path)
+    original = pathlib.Path.lstat
+
+    def unavailable(path):
+        if path.name == "secondary":
+            raise PermissionError("cannot inspect secondary")
+        return original(path)
+
+    monkeypatch.setattr(pathlib.Path, "lstat", unavailable)
+    product = validate.run(work, RULES)
+    assert product["errors"] == []
+    assert "secondary" not in product
+
+
+def test_archive_hint_cannot_push_a_valid_product_over_the_read_limit(tmp_path):
+    work = _upload(tmp_path)
+    config_path = work / "config.json"
+    config = json.loads(config_path.read_text())
+    config["_outputs"][0]["meta"]["note"] = ""
+    config_path.write_text(json.dumps(config))
+    validate.run(work, RULES)
+    path = work / "product.json"
+    note = "x" * (1024 * 1024 - path.stat().st_size + 1)
+    config["_outputs"][0]["meta"]["note"] = note
+    config_path.write_text(json.dumps(config))
+
+    validate.run(work, RULES)
+    assert path.stat().st_size <= 1024 * 1024
+    assert json.loads(path.read_text())["meta"]["note"] == note
 
 
 def test_gradient_count_mismatch_is_a_warning(tmp_path):
@@ -132,7 +186,9 @@ def test_missing_required_file_is_an_error(tmp_path):
     config = json.loads((work / "config.json").read_text())
     del config["bvecs"]
     (work / "config.json").write_text(json.dumps(config))
-    assert any("bvecs" in e for e in validate.run(work, RULES)["errors"])
+    product = validate.run(work, RULES)
+    assert any("bvecs" in e for e in product["errors"])
+    assert "secondary" not in product
 
 
 def test_missing_configured_required_file_is_an_error(tmp_path):
