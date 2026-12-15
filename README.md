@@ -54,7 +54,10 @@ and older Apps without a dedicated output folder continue to use only the config
 
 Batch runners that explicitly set `_catalog_batch.materialize_output` to `true` receive regular
 output files and directories, including companion assets and canonical aliases. This supports S3
-uploads that skip symlinks. Other runners retain symlinked outputs. Each run replaces the validator's
+uploads that skip symlinks. Other runners keep files as symlinks; folders become real folders of
+hard links (no extra disk space), so a dependent task in the same process can copy one with
+`cp -R "$input" ./name/` (GNU `cp -R` copies a symlinked folder as a link and fails). If hard links
+are not possible (another filesystem, or links not permitted) the folder stays a symlink. Each run replaces the validator's
 output tree, leaving the producer files intact. For an App output folder, the Batch scheduler sends its
 producer ID and subdirectory and the runner confirms full staging before invoking the validator.
 A marked job with a missing or mismatched descriptor or staging confirmation fails explicitly.
