@@ -1,4 +1,8 @@
-"""Assemble the validator-owned output directory for symlink-following or AWS Batch archives."""
+"""Assemble the validator-owned output directory for symlink-following or AWS Batch archives.
+
+On other runners files stay symlinks and folders become folders of hard links (a symlink
+if hard links fail), so a dependent task can copy a folder with `cp -R`.
+"""
 import errno
 import os
 from pathlib import Path
@@ -42,23 +46,38 @@ class OutputFiles:
             try:
                 self._copy(source, target, set())
             except (OSError, RuntimeError, ValueError):
-                # Keep a failed directory copy from leaking a partial artifact into the output.
-                if target.is_dir():
-                    shutil.rmtree(target)
-                elif target.exists():
-                    target.unlink()
-                self.copies = {inode: copy for inode, copy in self.copies.items()
-                               if copy != target and target not in copy.parents}
+                self._discard(target)
                 raise
         else:
+            if source.is_dir():
+                # A dependent task in the same process reads this folder in place, and Apps copy it
+                # with `cp -R "$input" ./name/`, which copies a symlinked folder as a link and fails.
+                # A folder of hard links is a real folder that costs no extra disk space.
+                try:
+                    self._copy(source, target, set(), hard_links_only=True)
+                    self.sources[name] = source
+                    self.parents.update(name.parents)
+                    return
+                except (OSError, RuntimeError, ValueError):
+                    # Another filesystem, links not permitted, special files: keep the old link.
+                    self._discard(target)
             # Anchor the link to its final location, not our scratch directory.
             target.symlink_to(os.path.relpath(source, Path("output") / name.parent))
         self.sources[name] = source
         self.parents.update(name.parents)
 
-    def _copy(self, source, target, parents):
+    def _discard(self, target):
+        """Keep a failed directory copy from leaking a partial artifact into the output."""
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        elif os.path.lexists(target):
+            target.unlink()
+        self.copies = {inode: copy for inode, copy in self.copies.items()
+                       if copy != target and target not in copy.parents}
+
+    def _copy(self, source, target, parents, hard_links_only=False):
         path = source.resolve(strict=True)
-        if not any(root == path or root in path.parents for root in self.allowed):
+        if not hard_links_only and not any(root == path or root in path.parents for root in self.allowed):
             raise ValueError("source link leaves the declared inputs")
         info = path.stat()
         identity = (info.st_dev, info.st_ino)
@@ -69,7 +88,7 @@ class OutputFiles:
                 raise ValueError("cyclic directory link in App output")
             target.mkdir()
             for child in path.iterdir():
-                self._copy(child, target / child.name, parents | {identity})
+                self._copy(child, target / child.name, parents | {identity}, hard_links_only)
         elif path.is_file():
             if identity in self.copies:
                 os.link(self.copies[identity], target)
@@ -78,7 +97,8 @@ class OutputFiles:
                     os.link(path, target)
                 except OSError as exc:
                     # Staged mounts can prohibit hard links or be a different filesystem.
-                    if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EROFS, errno.ENOTSUP, errno.ENOSYS):
+                    if hard_links_only or exc.errno not in (errno.EXDEV, errno.EPERM, errno.EROFS, errno.ENOTSUP,
+                                                            errno.ENOSYS):
                         raise
                     shutil.copy2(path, target)
                 self.copies[identity] = target

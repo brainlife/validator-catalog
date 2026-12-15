@@ -1,6 +1,8 @@
+import errno
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import zlib
 
@@ -8,6 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import output_files
 import validate
 
 REPORT_HTML = "5e56dc330f7fa604cc3cc291"
@@ -101,7 +104,7 @@ def test_png_alias_and_original_filename_survive_publication(tmp_path, batch):
     output = work / "output"
     assert (output / "image.png").samefile(output / "psd.png")
     assert (output / "image.png").is_symlink() == (not batch)
-    assert (output / "figs").is_symlink() == (not batch)
+    assert not (output / "figs").is_symlink()  # folders are real folders on every runner
     if batch:
         assert not any(p.is_symlink() for p in output.rglob("*"))
         (tmp_path / "task").rename(tmp_path / "removed-producer")
@@ -260,3 +263,37 @@ def test_canonical_report_directory_cannot_link_its_own_ancestor(tmp_path, batch
     set_config(work, lambda c: c.update(_catalog_batch=batch_options(batch)))
     assert any("cyclic directory" in e for e in validate.run(work, rules)["errors"])
     assert not (work / "output/html").exists()
+
+
+CORTEXMAP = "5c58aa5ef9109beac4b52f61"
+
+
+def test_directory_output_is_a_real_folder_a_dependent_app_can_copy(tmp_path):
+    # brainlife/amaretti-next#35: a dependent task in the same process reads
+    # ../<validator>/output/cortexmap. Apps copy it with `cp -R "$cortexmap" ./cortexmap/`;
+    # GNU cp copies a symlinked folder as a link, which fails ("cannot create symbolic link").
+    files = {"cortexmap/surf/lh.white.surf.gii": "surf", "cortexmap/func/lh.ndi.func.gii": "ndi"}
+    work, rules = _app_output(tmp_path, CORTEXMAP, files, {"cortexmap": "cortexmap"})
+    assert not validate.run(work, rules)["errors"]
+    folder = work / "output/cortexmap"
+    assert folder.is_dir() and not folder.is_symlink()
+    assert not any(p.is_symlink() for p in folder.rglob("*"))
+    # Hard links: no second copy of the data on disk.
+    assert (folder / "func/lh.ndi.func.gii").samefile(tmp_path / "task/out_dir/cortexmap/func/lh.ndi.func.gii")
+    dependent = tmp_path / "dependent"
+    dependent.mkdir()
+    subprocess.run(["cp", "-R", "../validator/output/cortexmap", "./cortexmap/"], cwd=dependent, check=True)
+    assert (dependent / "cortexmap/func/lh.ndi.func.gii").read_text() == "ndi"
+
+
+def test_directory_output_falls_back_to_a_link_when_hard_links_fail(tmp_path, monkeypatch):
+    files = {"cortexmap/func/lh.ndi.func.gii": "ndi"}
+    work, rules = _app_output(tmp_path, CORTEXMAP, files, {"cortexmap": "cortexmap"})
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(errno.EPERM, "hard links not allowed")
+    monkeypatch.setattr(output_files.os, "link", refuse)
+    assert not validate.run(work, rules)["errors"]
+    folder = work / "output/cortexmap"
+    assert folder.is_symlink()
+    assert (folder / "func/lh.ndi.func.gii").read_text() == "ndi"
