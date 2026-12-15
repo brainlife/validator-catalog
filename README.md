@@ -116,6 +116,11 @@ Kept with the brainlife.io datatype catalog (`docs/superpowers/specs/2026-11-25-
 
 ## Image previews
 
+After successful validation, the validator checks for a `secondary` path in its task
+directory. If the path is absent, it writes `"secondary": false` in `product.json`
+so Warehouse can skip the extra archive task. Existing paths and inconclusive
+checks leave the decision to Warehouse.
+
 For catalog-declared NIfTI, MGH and MGZ images, the validator embeds a labeled PNG
 of three native voxel slices in `product.json`'s `brainlife` array. The preview
 reorders and flips the voxel axes to their nearest anatomical directions and

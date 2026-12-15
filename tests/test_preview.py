@@ -106,7 +106,9 @@ def test_parcellations_show_multiple_labels_in_constant_ranges(tmp_path):
     data[2:10, 5:15, 9:12] = 41
     data[11:18, 5:15, 9:12] = 42
     work = setup_task(tmp_path, "parc.nii.gz", data, rule_name="neuro/parcellation/volume")
-    pixels = np.array(png(render(work)["brainlife"][0]))
+    product = render(work)
+    assert product["secondary"] is False
+    pixels = np.array(png(product["brainlife"][0]))
     colors = np.unique(pixels[:preview.PANEL].reshape(-1, 3), axis=0)
     assert len(colors) >= 3 and np.any(colors[:, 0] != colors[:, 1])
 
@@ -184,7 +186,7 @@ def test_enforces_png_and_complete_product_byte_limits(tmp_path, monkeypatch):
 
 
 def test_preview_runtime_failure_does_not_fail_main(tmp_path):
-    work = setup_task(tmp_path, "image.nii", np.ones((4, 5, 6), dtype=np.float32))
+    work = setup_task(tmp_path, "image.nii.gz", np.ones((4, 5, 6), dtype=np.float32))
     (work / "config.json").write_text(json.dumps(
         {"mask": "../producer/blob", "_outputs": [{"datatype": "5a281aee2c214c9ba83ce620"}]}))
     # Substitute only the external runtime; real catalog validation still runs.
@@ -197,6 +199,8 @@ def test_preview_runtime_failure_does_not_fail_main(tmp_path):
     assert "preview runtime failed" in result.stderr
     assert (work / "output" / "mask.nii.gz").is_symlink()
     product = json.loads((work / "product.json").read_text())
+    assert product["errors"] == []
+    assert product["secondary"] is False
     assert product["brainlife"] == []
     assert any("runtime failed" in warning for warning in product["warnings"])
 
@@ -236,6 +240,7 @@ def test_main_skips_preview_runtime_for_nonvisual_outputs(tmp_path):
     subprocess.run(["/bin/bash", str(ROOT / "main")], cwd=tmp_path, check=True,
                    env={**os.environ, "PATH": str(tmp_path) + ":" + os.environ["PATH"]})
     assert not (tmp_path / "unexpected-dipy").exists()
+    assert json.loads((tmp_path / "product.json").read_text())["secondary"] is False
     assert json.loads((tmp_path / "output/record.json").read_text()) == {"ok": True}
 
 
