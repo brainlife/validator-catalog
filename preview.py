@@ -171,12 +171,17 @@ def raster_preview(path):
     from PIL import Image
 
     with Image.open(str(path)) as image:
-        if image.format not in ("PNG", "JPEG"):
+        # Phone and camera JPEGs often carry extra pictures (MPF); Pillow calls them MPO. Frame 0 is the photo.
+        if image.format not in ("PNG", "JPEG", "MPO"):
             raise ValueError("unsupported raster format")
         if image.width * image.height > MAX_PIXELS:
             raise ValueError("image exceeds the preview size limit")
-        exif = image._getexif() if image.format == "JPEG" else None
+        exif = image._getexif() if image.format in ("JPEG", "MPO") else None
         orientation = (exif or {}).get(274)
+        description = "Thumbnail of the uploaded image; transparency is shown on light gray."
+        if image.mode in ("I", "F") or image.mode.startswith("I;16"):
+            image = scale_to_8bit(image)
+            description += " Intensities were scaled from the 1st to the 99th percentile to 0-255."
         image.thumbnail((320, 320), Image.LANCZOS)
         transforms = {2: Image.FLIP_LEFT_RIGHT, 3: Image.ROTATE_180, 4: Image.FLIP_TOP_BOTTOM,
                       5: Image.TRANSPOSE, 6: Image.ROTATE_270, 7: Image.TRANSVERSE, 8: Image.ROTATE_90}
@@ -185,7 +190,22 @@ def raster_preview(path):
         rgba = image.convert("RGBA")
         opaque = Image.new("RGB", rgba.size, (224, 224, 224))
         opaque.paste(rgba, mask=rgba.getchannel("A"))
-        return opaque, "Thumbnail of the uploaded image; transparency is shown on light gray."
+        return opaque, description
+
+
+def scale_to_8bit(image):
+    """Map a 16/32-bit grayscale image to 8 bits; converting it directly clips everything above 255 to white."""
+    import numpy as np
+    from PIL import Image
+
+    values = np.asarray(image, dtype=np.float32)
+    finite = values[np.isfinite(values)]
+    low, high = np.percentile(finite, (1, 99)) if finite.size else (0.0, 0.0)
+    if high > low:
+        values = (values - low) * (255.0 / (high - low))
+    else:
+        values = np.zeros_like(values)
+    return Image.fromarray(np.clip(np.nan_to_num(values), 0, 255).astype(np.uint8))
 
 
 def encode_png(image):

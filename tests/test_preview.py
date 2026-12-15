@@ -237,3 +237,46 @@ def test_main_skips_preview_runtime_for_nonvisual_outputs(tmp_path):
                    env={**os.environ, "PATH": str(tmp_path) + ":" + os.environ["PATH"]})
     assert not (tmp_path / "unexpected-dipy").exists()
     assert json.loads((tmp_path / "output/record.json").read_text()) == {"ok": True}
+
+
+def test_16_bit_grayscale_png_is_scaled_not_clipped_to_white(tmp_path):
+    # A 0-4000 gradient: without intensity scaling almost every pixel clips to 255.
+    ramp = np.tile(np.linspace(0, 4000, 64).astype(np.uint16), (16, 1))
+    path = tmp_path / "gradient.png"
+    Image.fromarray(ramp).save(path)
+    with Image.open(str(path)) as check:
+        assert check.mode.startswith("I")  # "I;16" on current Pillow, "I" on older versions
+    thumb, desc = preview.raster_preview(path)
+    gray = np.asarray(thumb)[..., 0]
+    assert np.mean(gray == 255) < 0.1
+    assert gray[:, 0].max() < 32 and gray[:, -1].min() > 223
+    assert np.all(np.diff(gray[8].astype(int)) >= 0)
+    assert "scaled" in desc
+
+
+def test_32_bit_integer_image_is_scaled(tmp_path):
+    ramp = np.tile(np.linspace(0, 70000, 64).astype(np.int32), (4, 1))
+    gray = np.asarray(preview.scale_to_8bit(Image.fromarray(ramp)))
+    assert gray.dtype == np.uint8 and gray[0, 0] == 0 and gray[0, -1] == 255 and 100 < gray[0, 32] < 155
+
+
+def test_constant_high_bit_depth_image_does_not_divide_by_zero(tmp_path):
+    path = tmp_path / "flat.png"
+    Image.fromarray(np.full((4, 4), 3000, dtype=np.uint16)).save(path)
+    thumb, _ = preview.raster_preview(path)
+    assert thumb.size == (4, 4)
+
+
+def test_phone_mpo_jpeg_uses_first_image_and_its_orientation(tmp_path):
+    path = tmp_path / "photo.jpg"
+    first = Image.new("RGB", (12, 8), (200, 30, 30))
+    second = Image.new("RGB", (12, 8), (30, 30, 200))
+    exif = first.getexif()
+    exif[274] = 6
+    first.save(path, format="MPO", save_all=True, append_images=[second], exif=exif)
+    with Image.open(str(path)) as check:
+        assert check.format == "MPO" and getattr(check, "n_frames", 1) == 2
+    thumb, _ = preview.raster_preview(path)
+    assert thumb.size == (8, 12)
+    red, green, blue = np.asarray(thumb).reshape(-1, 3).mean(axis=0)
+    assert red > 150 and blue < 80

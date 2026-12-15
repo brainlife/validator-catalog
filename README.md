@@ -120,7 +120,10 @@ preserves the pixel aspect ratio. Each view uses the slice with the most finite,
 nonzero voxels, with ties resolved toward the center. Four-dimensional images
 use their first volume. Grayscale is scaled to the displayed slices; parcellation
 label colors are illustrative and may repeat. PNG and JPEG inputs receive
-thumbnails. For `generic/image/png` and `generic/images`, previews can also use
+thumbnails. A 16- or 32-bit grayscale PNG is scaled from its 1st to its 99th
+percentile to 0-255 for the thumbnail, so high values do not clip to white. A
+JPEG holding several pictures (MPO, written by many phones and cameras) uses its
+first picture. For `generic/image/png` and `generic/images`, previews can also use
 alternate image names in the primary output and files directly under `images/`.
 
 At most three files get a preview, in catalog order then filename order. Each PNG
