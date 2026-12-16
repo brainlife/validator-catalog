@@ -19,6 +19,7 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | A required file or directory was not uploaded | error |
 | A required role is missing from an App output | warning (see below) |
 | An App output has no data for its datatype, including one with all-optional fields | error |
+| An App declared an output folder that is not in its task | error |
 | A file is empty | error |
 | A gzip file is truncated or corrupt (`.nii.gz`, `.mgz`, `.gz`) | error |
 | A NIfTI file has no valid NIfTI-1 or NIfTI-2 header | error |
@@ -36,8 +37,15 @@ layout, unreadable or wrong-format files) is a **warning**, not an error. Wareho
 when a validator reports an error, while the task itself still shows as finished, so an error would
 silently drop the App's dataset. Before this validator, App outputs of these datatypes were archived
 as written; they still are, and the warning tells the App developer what to fix. These problems still
-stop an App output: it has no data at all, its folder cannot be read, its files cannot be published to
-`output/`, or an AWS Batch runner did not confirm staging the complete output folder. Direct uploads keep every error above.
+stop an App output: it has no data at all, its declared output folder is missing, its folder cannot be
+read, its files cannot be published to `output/`, or an AWS Batch runner did not confirm staging the
+complete output folder. When one of these stops it, the catalog mismatches are listed as errors too,
+since nothing is archived. Direct uploads keep every error above.
+
+Only what is published counts as data. For older Apps that map each file from the task folder, a
+configured path that does not exist is skipped (no broken link), and a log or other file beside the
+mapped paths does not count. In a dedicated output folder whose layout does not match the catalog,
+any non-empty file the App wrote counts, so loose tract bundles are still archived.
 
 The format of each file comes from its name in the catalog (`dwi.nii.gz` is NIfTI, `channels.tsv`
 is TSV, and so on). Files with unknown extensions are only checked for being present and not empty.

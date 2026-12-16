@@ -1,5 +1,6 @@
 import errno
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -175,6 +176,49 @@ def test_loose_tract_bundles_from_an_app_are_archived(tmp_path):
     assert product["secondary"] is False
     for name, data in bundles.items():
         assert (work / "output" / name).read_text() == data
+
+
+def test_missing_declared_app_folder_fails_without_broken_links(tmp_path):
+    # The App declared out_dir, but the folder is not in the task: nothing to archive.
+    work, rules = _app_output(tmp_path, TCKS, {"a.tck": "mrtrix tracks\nEND\n"},
+                              {"tcks_json": "tcks.json", "tcks": "tcks"})
+    for entry in (tmp_path / "task/out_dir").iterdir():
+        entry.unlink()
+    (tmp_path / "task/out_dir").rmdir()
+    product = validate.run(work, rules)
+    assert any("App output folder 'out_dir' was not found" in e for e in product["errors"]), product["errors"]
+    assert not (work / "output").exists() or not any((work / "output").iterdir())
+
+
+def _legacy_app_output(tmp, datatype, files, config_files):
+    # Older Apps map each configured file from the task root (subdir "./").
+    work, rules = _app_output(tmp, datatype, {}, {})
+    for name, data in files.items():
+        write(tmp / "task", name, data)
+    def legacy(config):
+        config.update({fid: f"../task/{name}" for fid, name in config_files.items()})
+        config["_inputs"][0]["subdir"] = "./"
+    set_config(work, legacy)
+    return work, rules
+
+
+def test_legacy_mapping_skips_missing_paths_and_archives_the_rest(tmp_path):
+    work, rules = _legacy_app_output(tmp_path, TCKS, {"tcks/a.tck": "mrtrix tracks\nEND\n"},
+                                     {"tcks_json": "tcks.json", "tcks": "tcks"})
+    product = validate.run(work, rules)
+    archived_with_warning(product, "tcks.json")
+    assert (work / "output/tcks/a.tck").read_text() == "mrtrix tracks\nEND\n"
+    assert not os.path.lexists(work / "output/tcks.json")
+
+
+def test_legacy_mapping_with_only_a_stray_log_fails(tmp_path):
+    # A log in the task folder is not data: only the configured paths are published.
+    work, rules = _legacy_app_output(tmp_path, TCKS, {"app.log": "started\n"},
+                                     {"tcks_json": "tcks.json", "tcks": "tcks"})
+    product = validate.run(work, rules)
+    assert "App output contains no data for this datatype" in product["errors"]
+    assert not any("archived as written" in w for w in product["warnings"])
+    assert not (work / "output").exists() or not any((work / "output").iterdir())
 
 
 def test_app_output_with_only_empty_files_still_fails(tmp_path):
