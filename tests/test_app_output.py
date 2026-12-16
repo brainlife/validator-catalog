@@ -194,9 +194,16 @@ def test_loose_tract_bundles_from_an_app_are_rebuilt_into_the_standard_layout(tm
     manifest = json.loads((output / "tcks.json").read_text())
     assert manifest == [{"name": Path(n).stem, "filename": n, "nfibers": int(Path(n).stem.split("_")[3]) * 100
                          + int(Path(n).stem.split("_")[4])} for n in sorted(bundles)]
+    # A real folder of real files, so a dependent App can `cp -R` it (brainlife/amaretti-next#35).
+    assert not any(p.is_symlink() for p in (output / "tcks").rglob("*"))
     if batch:
         assert not any(p.is_symlink() for p in output.rglob("*"))
         (tmp_path / "task").rename(tmp_path / "removed-producer")
+    else:
+        dependent = tmp_path / "dependent"
+        dependent.mkdir()
+        subprocess.run(["cp", "-R", "../validator/output/tcks", "./tcks/"], cwd=dependent, check=True)
+        assert sorted(p.name for p in (dependent / "tcks").iterdir()) == sorted(bundles)
     for name, data in bundles.items():
         assert (output / "tcks" / name).read_bytes() == data
         assert (output / name).read_bytes() == data  # the loose originals are kept too

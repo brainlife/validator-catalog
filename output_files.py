@@ -19,7 +19,8 @@ class OutputFiles:
         self.parents = set()
         self.copies = {}
 
-    def add(self, source, name):
+    def add(self, source, name, hard_link=False):
+        """hard_link: on symlink runners, publish a file as a hard link (a symlink if that fails)."""
         source = Path(source)
         name = Path(name)
         if name.is_absolute() or ".." in name.parts:
@@ -49,7 +50,7 @@ class OutputFiles:
                 self._discard(target)
                 raise
         else:
-            if source.is_dir():
+            if source.is_dir() or hard_link and source.is_file():
                 # A dependent task in the same process reads this folder in place, and Apps copy it
                 # with `cp -R "$input" ./name/`, which copies a symlinked folder as a link and fails.
                 # A folder of hard links is a real folder that costs no extra disk space.
@@ -64,6 +65,19 @@ class OutputFiles:
             # Anchor the link to its final location, not our scratch directory.
             target.symlink_to(os.path.relpath(source, Path("output") / name.parent))
         self.sources[name] = source
+        self.parents.update(name.parents)
+
+    def write(self, name, data):
+        """Publish a file the validator generated (not taken from the inputs) as a real file."""
+        name = Path(name)
+        if name.is_absolute() or ".." in name.parts or name in self.sources or name in self.parents \
+                or any(parent in self.sources for parent in name.parents):
+            raise ValueError(f"cannot write generated file {name}")
+        target = self.folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "x") as stream:
+            stream.write(data)
+        self.sources[name] = target
         self.parents.update(name.parents)
 
     def _discard(self, target):
