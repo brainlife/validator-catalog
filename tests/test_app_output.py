@@ -154,7 +154,9 @@ def test_corrupt_canonical_file_is_reported_and_still_archived(tmp_path):
 
 
 @pytest.mark.parametrize("datatype,files,roles", [
-    (TCKS, {"a.tck": "mrtrix tracks"}, {"tcks_json": "tcks.json", "tcks": "tcks"}),
+    # A .tck that is not an MRtrix track file is not rebuilt into tcks/.
+    (TCKS, {"a.tck": "not tracks"}, {"tcks_json": "tcks.json", "tcks": "tcks"}),
+    # generic/images has no documented images.json format, so it is never rebuilt.
     ("5967b799b09297d8d831709e", {"a.jpg": "loose"}, {"images_json": "images.json", "images": "images"}),
 ])
 def test_collection_without_declared_layout_is_reported_and_still_archived(tmp_path, datatype, files, roles):
@@ -165,17 +167,80 @@ def test_collection_without_declared_layout_is_reported_and_still_archived(tmp_p
     assert sorted(p.name for p in (work / "output").iterdir()) == sorted(files)
 
 
-def test_loose_tract_bundles_from_an_app_are_archived(tmp_path):
+def tck(count=None, extra=""):
+    header = "mrtrix tracks\ndatatype: Float32LE\n" + (f"count: {count}\n" if count is not None else "") + extra
+    return (header + "file: . 128\nEND\n").encode() + b"\0" * 16
+
+
+def rebuilt_with_warning(product, count):
+    assert product["errors"] == []
+    assert not any("archived as written" in w for w in product["warnings"]), product["warnings"]
+    assert any(f"rebuilt tcks/ and tcks.json from {count} loose .tck" in w for w in product["warnings"]), \
+        product["warnings"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_loose_tract_bundles_from_an_app_are_rebuilt_into_the_standard_layout(tmp_path, batch):
     # The layout reported on brainlife.io: neuro/tcks with bundles but no tcks/ or tcks.json.
-    bundles = {f"OR_{h}_ecc_{lo}_{hi}.tck": "mrtrix tracks\nEND\n"
+    bundles = {f"OR_{h}_ecc_{lo}_{hi}.tck": tck(lo * 100 + hi)
                for h in ("lh", "rh") for lo, hi in ((3, 7), (7, 15), (15, 30))}
     work, rules = _app_output(tmp_path, TCKS, bundles, {"tcks_json": "tcks.json", "tcks": "tcks"})
+    set_config(work, lambda c: c.update(_catalog_batch=batch_options(batch)))
     product = validate.run(work, rules)
-    archived_with_warning(product, "tcks: expected a directory")
-    archived_with_warning(product, "tcks.json: expected a file")
+    rebuilt_with_warning(product, 6)
     assert product["secondary"] is False
+    output = work / "output"
+    assert (output / "tcks").is_dir() and not (output / "tcks").is_symlink()
+    manifest = json.loads((output / "tcks.json").read_text())
+    assert manifest == [{"name": Path(n).stem, "filename": n, "nfibers": int(Path(n).stem.split("_")[3]) * 100
+                         + int(Path(n).stem.split("_")[4])} for n in sorted(bundles)]
+    if batch:
+        assert not any(p.is_symlink() for p in output.rglob("*"))
+        (tmp_path / "task").rename(tmp_path / "removed-producer")
     for name, data in bundles.items():
-        assert (work / "output" / name).read_text() == data
+        assert (output / "tcks" / name).read_bytes() == data
+        assert (output / name).read_bytes() == data  # the loose originals are kept too
+
+
+def test_tck_header_without_a_count_gets_null_nfibers(tmp_path):
+    files = {"a.tck": tck(), "b.tck": tck("many"), "c.tck": tck(5, extra="count: 7\n")}
+    work, rules = _app_output(tmp_path, TCKS, files, {"tcks_json": "tcks.json", "tcks": "tcks"})
+    rebuilt_with_warning(validate.run(work, rules), 3)
+    manifest = json.loads((work / "output/tcks.json").read_text())
+    assert [e["nfibers"] for e in manifest] == [None, None, 5]
+
+
+def test_count_after_end_of_header_is_ignored(tmp_path):
+    files = {"a.tck": b"mrtrix tracks\nEND\ncount: 9\n"}
+    work, rules = _app_output(tmp_path, TCKS, files, {"tcks_json": "tcks.json", "tcks": "tcks"})
+    rebuilt_with_warning(validate.run(work, rules), 1)
+    assert json.loads((work / "output/tcks.json").read_text())[0]["nfibers"] is None
+
+
+@pytest.mark.parametrize("files", [
+    {"a.tck": tck(3), "tcks/b.tck": tck(4)},          # the App also wrote a tcks/ folder
+    {"a.tck": tck(3), "tcks.json": "[]"},              # the App wrote its own manifest
+    {"a.tck": tck(3), "b.tck": b"not a track file"},   # one loose file is not a .tck
+    {"notes.txt": "no tracks"},                        # nothing to rebuild from
+])
+def test_ambiguous_tract_layouts_are_archived_as_written(tmp_path, files):
+    work, rules = _app_output(tmp_path, TCKS, files, {"tcks_json": "tcks.json", "tcks": "tcks"})
+    product = validate.run(work, rules)
+    assert product["errors"] == []
+    assert any("archived as written" in w for w in product["warnings"]), product["warnings"]
+    assert not any("rebuilt" in w for w in product["warnings"])
+    if "tcks.json" not in files:
+        assert not os.path.lexists(work / "output/tcks.json")
+    if not any(n.startswith("tcks/") for n in files):
+        assert not os.path.lexists(work / "output/tcks")
+
+
+def test_upload_with_loose_tracks_is_not_rebuilt(tmp_path):
+    work, rules = _app_output(tmp_path, TCKS, {"a.tck": tck(3)}, {"tcks_json": "tcks.json", "tcks": "tcks"})
+    set_config(work, lambda c: c.pop("_app"))
+    product = validate.run(work, rules)
+    assert any("tcks: expected a directory" in e for e in product["errors"])
+    assert not (work / "output/tcks.json").is_file()
 
 
 def test_missing_declared_app_folder_fails_without_broken_links(tmp_path):
