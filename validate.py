@@ -9,8 +9,10 @@ Reads config.json (file id -> uploaded path; _outputs[0] holds the datatype id, 
 checks each file against the datatype's file list (rules.json, generated from the
 brainlife/datatype-catalog repo; formats come from the file names),
 links every file into output/, and writes product.json. Errors fail the upload: a required file
-missing, or a file that is unreadable or not in its format. A bug
-in this script never blocks an upload: it becomes a warning and the files are still linked.
+missing, or a file that is unreadable or not in its format. For an App output the same problems are
+warnings: these datatypes were archived unchecked before this validator existed, and an error would
+silently drop the App's dataset. A bug in this script never blocks an upload: it becomes a warning
+and the files are still linked.
 Python standard library only.
 """
 import argparse
@@ -213,10 +215,15 @@ def _validate(config, rules, app_dir, writer):
                                          "format": "any"} for k, v in uploaded.items()]
     if not rule:
         product["warnings"].append("datatype has no catalog rules; files were linked without checks")
+    # Warehouse archives nothing when a validator reports an error, and the task still looks
+    # finished. Before this validator, App outputs of these datatypes were archived as written,
+    # so a layout or format mismatch in an App output is reported but does not drop the dataset.
+    is_app = bool(config.get("_app"))
+    layout = [] if is_app else product["errors"]
     root_report = False
     if app_dir and rule:
         try:
-            root_report = resolve_entry(app_dir, rule["name"], uploaded, product["errors"])
+            root_report = resolve_entry(app_dir, rule["name"], uploaded, layout)
         except (ValueError, OSError, RuntimeError) as exc:
             product["errors"].append(f"Cannot inspect App output: {exc}")
 
@@ -235,7 +242,7 @@ def _validate(config, rules, app_dir, writer):
             continue  # A root report may be self-contained or reference loose sibling assets.
         if f["id"] not in uploaded:
             if f.get("required"):
-                product["errors"].append(f"required file {f['id']} ({target}) was not uploaded")
+                layout.append(f"required file {f['id']} ({target}) was not uploaded")
             continue
         # App tasks configure every datatype path, including absent optional outputs.
         # Keep checking entries that exist, including dangling symlinks.
@@ -244,7 +251,7 @@ def _validate(config, rules, app_dir, writer):
         try:
             fmt = f.get("format") or format_for(target, "dirname" in f and "filename" not in f)
             errors, warnings, info = check_file(uploaded[f["id"]], fmt)
-            product["errors"] += errors
+            layout += errors
             product["warnings"] += warnings
             results[f["id"]] = info
         except Exception as e:  # never let a validator bug block an upload
@@ -252,6 +259,9 @@ def _validate(config, rules, app_dir, writer):
             traceback.print_exc()
         if not app_dir or os.path.lexists(uploaded[f["id"]]):
             add(uploaded[f["id"]], target)
+    if is_app:
+        product["warnings"] += [f"App output does not match the catalog for this datatype; archived as written: {e}"
+                                for e in layout]
     known = {f["id"] for f in files}
     for fid, path in uploaded.items():
         if fid not in known:  # e.g. a file added on brainlife.io after rules.json was generated
@@ -261,7 +271,10 @@ def _validate(config, rules, app_dir, writer):
         if not product["errors"]:
             paths = [pathlib.Path(uploaded[f["id"]]) for f in files if f["id"] in uploaded]
             try:
-                if files:
+                if layout:
+                    # The configured paths did not match; any non-empty file the App wrote counts.
+                    has_data = contains_file(app_dir, lambda p: p.stat().st_size > 0)
+                elif files:
                     has_data = any(p.is_file() and p.stat().st_size or
                                    p.is_dir() and contains_file(p, lambda x: x.stat().st_size > 0) for p in paths)
                 else:

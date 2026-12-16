@@ -17,7 +17,7 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | Check | Result if it fails |
 |---|---|
 | A required file or directory was not uploaded | error |
-| A required role is missing from an App output | error |
+| A required role is missing from an App output | warning (see below) |
 | An App output has no data for its datatype, including one with all-optional fields | error |
 | A file is empty | error |
 | A gzip file is truncated or corrupt (`.nii.gz`, `.mgz`, `.gz`) | error |
@@ -30,6 +30,14 @@ already have a dedicated validator (for example `brainlife/validator-neuro-anat`
 | SVG, HTML or GIfTI text markers are missing | warning |
 | A directory is empty; a Zarr directory has no `zarr.json`, `.zgroup` or `.zarray` | warning |
 | An App wrote files its datatype does not list (they are kept in the dataset) | warning |
+
+For **App outputs**, every check above that compares the files with the catalog (missing roles, wrong
+layout, unreadable or wrong-format files) is a **warning**, not an error. Warehouse archives nothing
+when a validator reports an error, while the task itself still shows as finished, so an error would
+silently drop the App's dataset. Before this validator, App outputs of these datatypes were archived
+as written; they still are, and the warning tells the App developer what to fix. These problems still
+stop an App output: it has no data at all, its folder cannot be read, its files cannot be published to
+`output/`, or an AWS Batch runner did not confirm staging the complete output folder. Direct uploads keep every error above.
 
 The format of each file comes from its name in the catalog (`dwi.nii.gz` is NIfTI, `channels.tsv`
 is TSV, and so on). Files with unknown extensions are only checked for being present and not empty.
@@ -47,10 +55,10 @@ and older Apps without a dedicated output folder continue to use only the config
   It becomes `index.html` and retains its original filename; relative links continue to resolve beside
   it. A root report identified by an HTML document marker can be self-contained or use loose assets,
   so a separate `html/` directory is optional for this layout. Existing nested reports stay in `html/`
-  with their original asset paths. An assets-only folder without a report is an error.
-- Required components of other datatypes must be present. In particular, loose image or tract files
-  do not replace a collection's manifest and data folder. A parcellation image still needs its
-  label mapping.
+  with their original asset paths. An assets-only folder without a report gets a warning.
+- Loose image or tract files do not replace a collection's manifest and data folder, and a
+  parcellation image still needs its label mapping. An App output missing these is archived as
+  written, with a warning naming each missing component.
 
 Batch runners that explicitly set `_catalog_batch.materialize_output` to `true` receive regular
 output files and directories, including companion assets and canonical aliases. This supports S3
