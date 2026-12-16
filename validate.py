@@ -9,8 +9,10 @@ Reads config.json (file id -> uploaded path; _outputs[0] holds the datatype id, 
 checks each file against the datatype's file list (rules.json, generated from the
 brainlife/datatype-catalog repo; formats come from the file names),
 links every file into output/, and writes product.json. Errors fail the upload: a required file
-missing, or a file that is unreadable or not in its format. A bug
-in this script never blocks an upload: it becomes a warning and the files are still linked.
+missing, or a file that is unreadable or not in its format. For an App output the same problems are
+warnings: these datatypes were archived unchecked before this validator existed, and an error would
+silently drop the App's dataset. A bug in this script never blocks an upload: it becomes a warning
+and the files are still linked.
 Python standard library only.
 """
 import argparse
@@ -24,7 +26,7 @@ import sys
 import traceback
 import zlib
 
-from app_layout import batch_staging_error, contains_file, output_folder, resolve_entry
+from app_layout import batch_staging_error, contains_file, normalized_subdir, output_folder, resolve_entry
 from output_files import publish
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -207,16 +209,28 @@ def _validate(config, rules, app_dir, writer):
     if staging_error:
         product["errors"].append(staging_error)
         return product
+    is_app = bool(config.get("_app"))
+    source = (config.get("_inputs") or [{}])[0]
+    if is_app and not app_dir and normalized_subdir(source.get("subdir")) != "":
+        # The App declared an output folder that is not there: linking the configured paths
+        # would only publish broken links. Older Apps that map files from ./ have no folder.
+        product["errors"].append(f"App output folder {source.get('subdir')!r} was not found "
+                                 f"in task {source.get('task_id')!r}")
+        return product
     rule = rules.get(out.get("datatype", ""))
     uploaded = {k: v for k, v in config.items() if not k.startswith("_") and isinstance(v, str)}
     files = rule["files"] if rule else [{"id": k, "filename": os.path.basename(v), "required": False,
                                          "format": "any"} for k, v in uploaded.items()]
     if not rule:
         product["warnings"].append("datatype has no catalog rules; files were linked without checks")
+    # Warehouse archives nothing when a validator reports an error, and the task still looks
+    # finished. Before this validator, App outputs of these datatypes were archived as written,
+    # so a layout or format mismatch in an App output is reported but does not drop the dataset.
+    layout = [] if is_app else product["errors"]
     root_report = False
     if app_dir and rule:
         try:
-            root_report = resolve_entry(app_dir, rule["name"], uploaded, product["errors"])
+            root_report = resolve_entry(app_dir, rule["name"], uploaded, layout)
         except (ValueError, OSError, RuntimeError) as exc:
             product["errors"].append(f"Cannot inspect App output: {exc}")
 
@@ -235,7 +249,7 @@ def _validate(config, rules, app_dir, writer):
             continue  # A root report may be self-contained or reference loose sibling assets.
         if f["id"] not in uploaded:
             if f.get("required"):
-                product["errors"].append(f"required file {f['id']} ({target}) was not uploaded")
+                layout.append(f"required file {f['id']} ({target}) was not uploaded")
             continue
         # App tasks configure every datatype path, including absent optional outputs.
         # Keep checking entries that exist, including dangling symlinks.
@@ -244,32 +258,45 @@ def _validate(config, rules, app_dir, writer):
         try:
             fmt = f.get("format") or format_for(target, "dirname" in f and "filename" not in f)
             errors, warnings, info = check_file(uploaded[f["id"]], fmt)
-            product["errors"] += errors
+            layout += errors
             product["warnings"] += warnings
             results[f["id"]] = info
         except Exception as e:  # never let a validator bug block an upload
             product["warnings"].append(f"internal validator error on {f['id']}: {e!r}")
             traceback.print_exc()
-        if not app_dir or os.path.lexists(uploaded[f["id"]]):
+        # An App's configured path may be absent; linking it would publish a broken link.
+        if not is_app or os.path.lexists(uploaded[f["id"]]):
             add(uploaded[f["id"]], target)
     known = {f["id"] for f in files}
     for fid, path in uploaded.items():
         if fid not in known:  # e.g. a file added on brainlife.io after rules.json was generated
+            if is_app and not os.path.lexists(path):
+                continue
             product["warnings"].append(f"{fid} is not in the catalog rules for this datatype; linked unchecked")
             add(path, os.path.basename(path))
+    if is_app and not product["errors"]:
+        nonempty = lambda p: p.stat().st_size > 0
+        try:
+            if app_dir and (layout or not files):
+                # The configured paths did not match; any non-empty file the App wrote counts.
+                has_data = contains_file(app_dir, nonempty)
+            else:
+                # Only what was published counts, so a stray log beside older per-file
+                # mappings is not data, but a mapped folder of loose files is.
+                has_data = any(p.is_file() and nonempty(p) or p.is_dir() and contains_file(p, nonempty)
+                               for p in writer.sources.values())
+            if not has_data:
+                product["errors"].append("App output contains no data for this datatype")
+        except OSError as exc:
+            product["errors"].append(f"Cannot inspect App output: {exc}")
+    if is_app:
+        # Report the mismatches as warnings only when the output is archived.
+        if product["errors"]:
+            product["errors"] += layout
+        else:
+            product["warnings"] += [f"App output does not match the catalog for this datatype; archived as written: {e}"
+                                    for e in layout]
     if app_dir:
-        if not product["errors"]:
-            paths = [pathlib.Path(uploaded[f["id"]]) for f in files if f["id"] in uploaded]
-            try:
-                if files:
-                    has_data = any(p.is_file() and p.stat().st_size or
-                                   p.is_dir() and contains_file(p, lambda x: x.stat().st_size > 0) for p in paths)
-                else:
-                    has_data = contains_file(app_dir, lambda p: p.stat().st_size > 0)
-                if not has_data:
-                    product["errors"].append("App output contains no data for this datatype")
-            except OSError as exc:
-                product["errors"].append(f"Cannot inspect App output: {exc}")
         # Preserve loose assets beside the entrypoint, including unrecognized extensions.
         # Bound warnings independently of the number of files in large collections.
         extras = 0

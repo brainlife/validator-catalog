@@ -1,5 +1,6 @@
 import errno
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -48,6 +49,12 @@ def _app_output(tmp, datatype, files, config_files):
 
 
 
+def archived_with_warning(product, text):
+    """An App output that does not match the catalog is reported but still archived."""
+    assert product["errors"] == []
+    assert any("archived as written" in w and text in w for w in product["warnings"]), product["warnings"]
+
+
 def set_config(work, update):
     config = json.loads((work / "config.json").read_text())
     update(config)
@@ -91,8 +98,9 @@ def test_nested_report_keeps_original_asset_base(tmp_path):
                                    {"one.html": "<html></html>", "two.html": "<html></html>"}])
 def test_invalid_or_ambiguous_report_does_not_replace_entry(tmp_path, files):
     work, rules = _app_output(tmp_path, REPORT_HTML, files, REPORT_CFG)
-    assert validate.run(work, rules)["errors"]
+    archived_with_warning(validate.run(work, rules), "")
     assert not (work / "output/index.html").exists()
+    assert {p.name for p in (work / "output").iterdir()} == {Path(name).parts[0] for name in files}
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -116,14 +124,14 @@ def test_png_alias_and_original_filename_survive_publication(tmp_path, batch):
 @pytest.mark.parametrize("bad", [b"not png", b"\x89PNG\r\n\x1a\ntruncated", png()[:-1]])
 def test_invalid_alternate_png_kept_but_not_accepted(tmp_path, bad):
     work, rules = _app_output(tmp_path, IMAGE_PNG, {"wrong.png": bad}, IMAGE_CFG)
-    assert validate.run(work, rules)["errors"]
+    archived_with_warning(validate.run(work, rules), "wrong.png")
     assert not (work / "output/image.png").exists()
     assert (work / "output/wrong.png").read_bytes() == bad
 
 
 def test_png_requires_unambiguous_alternative_and_prefers_canonical(tmp_path):
     work, rules = _app_output(tmp_path, IMAGE_PNG, {"a.png": png(), "b.png": "bad"}, IMAGE_CFG)
-    assert any("Multiple .png" in e for e in validate.run(work, rules)["errors"])
+    archived_with_warning(validate.run(work, rules), "Multiple .png")
     write(tmp_path / "task/out_dir", "image.png", png())
     assert not validate.run(work, rules)["errors"]
     assert (work / "output/b.png").read_text() == "bad"
@@ -133,25 +141,89 @@ def test_canonical_fields_are_required_and_notes_do_not_supply_typed_data(tmp_pa
     work, rules = _app_output(tmp_path, PARC_VOLUME, {"notes.txt": "not a parcellation"},
                               {"parc": "parc.nii.gz", "label": "label.json"})
     product = validate.run(work, rules)
-    assert sorted(product["errors"]) == ["label.json: expected a file", "parc.nii.gz: expected a file"]
+    archived_with_warning(product, "label.json: expected a file")
+    archived_with_warning(product, "parc.nii.gz: expected a file")
     assert (work / "output/notes.txt").read_text() == "not a parcellation"
 
 
-def test_corrupt_canonical_file_is_still_an_error(tmp_path):
+def test_corrupt_canonical_file_is_reported_and_still_archived(tmp_path):
     work, rules = _app_output(tmp_path, PARC_VOLUME, {"label.json": "{bad"},
                               {"parc": "parc.nii.gz", "label": "label.json"})
-    assert any("cannot be read as json" in e for e in validate.run(work, rules)["errors"])
+    archived_with_warning(validate.run(work, rules), "cannot be read as json")
+    assert (work / "output/label.json").read_text() == "{bad"
 
 
 @pytest.mark.parametrize("datatype,files,roles", [
     (TCKS, {"a.tck": "mrtrix tracks"}, {"tcks_json": "tcks.json", "tcks": "tcks"}),
     ("5967b799b09297d8d831709e", {"a.jpg": "loose"}, {"images_json": "images.json", "images": "images"}),
 ])
-def test_collection_needs_declared_layout_and_manifest(tmp_path, datatype, files, roles):
+def test_collection_without_declared_layout_is_reported_and_still_archived(tmp_path, datatype, files, roles):
     work, rules = _app_output(tmp_path, datatype, files, roles)
     product = validate.run(work, rules)
-    assert len(product["errors"]) == 2
+    assert product["errors"] == []
+    assert sum("archived as written" in w for w in product["warnings"]) == 2
     assert sorted(p.name for p in (work / "output").iterdir()) == sorted(files)
+
+
+def test_loose_tract_bundles_from_an_app_are_archived(tmp_path):
+    # The layout reported on brainlife.io: neuro/tcks with bundles but no tcks/ or tcks.json.
+    bundles = {f"OR_{h}_ecc_{lo}_{hi}.tck": "mrtrix tracks\nEND\n"
+               for h in ("lh", "rh") for lo, hi in ((3, 7), (7, 15), (15, 30))}
+    work, rules = _app_output(tmp_path, TCKS, bundles, {"tcks_json": "tcks.json", "tcks": "tcks"})
+    product = validate.run(work, rules)
+    archived_with_warning(product, "tcks: expected a directory")
+    archived_with_warning(product, "tcks.json: expected a file")
+    assert product["secondary"] is False
+    for name, data in bundles.items():
+        assert (work / "output" / name).read_text() == data
+
+
+def test_missing_declared_app_folder_fails_without_broken_links(tmp_path):
+    # The App declared out_dir, but the folder is not in the task: nothing to archive.
+    work, rules = _app_output(tmp_path, TCKS, {"a.tck": "mrtrix tracks\nEND\n"},
+                              {"tcks_json": "tcks.json", "tcks": "tcks"})
+    for entry in (tmp_path / "task/out_dir").iterdir():
+        entry.unlink()
+    (tmp_path / "task/out_dir").rmdir()
+    product = validate.run(work, rules)
+    assert any("App output folder 'out_dir' was not found" in e for e in product["errors"]), product["errors"]
+    assert not (work / "output").exists() or not any((work / "output").iterdir())
+
+
+def _legacy_app_output(tmp, datatype, files, config_files):
+    # Older Apps map each configured file from the task root (subdir "./").
+    work, rules = _app_output(tmp, datatype, {}, {})
+    for name, data in files.items():
+        write(tmp / "task", name, data)
+    def legacy(config):
+        config.update({fid: f"../task/{name}" for fid, name in config_files.items()})
+        config["_inputs"][0]["subdir"] = "./"
+    set_config(work, legacy)
+    return work, rules
+
+
+def test_legacy_mapping_skips_missing_paths_and_archives_the_rest(tmp_path):
+    work, rules = _legacy_app_output(tmp_path, TCKS, {"tcks/a.tck": "mrtrix tracks\nEND\n"},
+                                     {"tcks_json": "tcks.json", "tcks": "tcks"})
+    product = validate.run(work, rules)
+    archived_with_warning(product, "tcks.json")
+    assert (work / "output/tcks/a.tck").read_text() == "mrtrix tracks\nEND\n"
+    assert not os.path.lexists(work / "output/tcks.json")
+
+
+def test_legacy_mapping_with_only_a_stray_log_fails(tmp_path):
+    # A log in the task folder is not data: only the configured paths are published.
+    work, rules = _legacy_app_output(tmp_path, TCKS, {"app.log": "started\n"},
+                                     {"tcks_json": "tcks.json", "tcks": "tcks"})
+    product = validate.run(work, rules)
+    assert "App output contains no data for this datatype" in product["errors"]
+    assert not any("archived as written" in w for w in product["warnings"])
+    assert not (work / "output").exists() or not any((work / "output").iterdir())
+
+
+def test_app_output_with_only_empty_files_still_fails(tmp_path):
+    work, rules = _app_output(tmp_path, TCKS, {"empty.tck": ""}, {"tcks_json": "tcks.json", "tcks": "tcks"})
+    assert "App output contains no data for this datatype" in validate.run(work, rules)["errors"]
 
 
 def test_empty_optional_only_app_output_fails(tmp_path):
