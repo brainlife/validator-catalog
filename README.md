@@ -82,7 +82,9 @@ Deploy the corresponding scheduler and runner support together before enabling t
 Unexpected exceptions in individual format checks are recorded as warnings. A failure to stage or
 publish a required output prevents successful archiving.
 
-Metadata, tags and datatype tags given at upload are passed through unchanged.
+Metadata, tags and datatype tags given at upload are passed through unchanged. If the validator
+would write a numeric `NaN`, `Infinity` or `-Infinity` to `product.json`, it fails before replacing
+the output directory or product. Text such as `"NaN"` is valid and stays intact.
 
 ## How it runs on brainlife.io
 
