@@ -182,7 +182,18 @@ def run(workdir, rules):
         else:
             allowed = [pathlib.Path(value).resolve() for key, value in config.items()
                        if not key.startswith("_") and isinstance(value, str)]
-    product = publish(config, allowed, lambda writer: _validate(config, rules, app_dir, writer))
+
+    def collect(writer):
+        product = _validate(config, rules, app_dir, writer)
+        # Finish encoding before publish replaces the previous run's output directory.
+        return product, _serialize_product(product)
+
+    product, payload = publish(config, allowed, collect)
+    pathlib.Path("product.json").write_text(payload)
+    return product
+
+
+def _serialize_product(product):
     # The optional renderer embeds previews in this product. Only a confirmed
     # missing path lets Warehouse skip checking for separate preview files.
     if not product["errors"]:
@@ -192,13 +203,15 @@ def run(workdir, rules):
             product["secondary"] = False
         except OSError as exc:
             print(f"WARNING: could not inspect secondary output: {exc}", file=sys.stderr)
-    payload = json.dumps(product, indent=1)
-    # Keep an otherwise valid product within Amaretti's 1 MiB read limit.
-    if len(payload) > 1024 * 1024 and "secondary" in product:
-        del product["secondary"]
-        payload = json.dumps(product, indent=1)
-    pathlib.Path("product.json").write_text(payload)
-    return product
+    try:
+        payload = json.dumps(product, indent=1, allow_nan=False)
+        # Keep an otherwise valid product within Amaretti's 1 MiB read limit.
+        if len(payload) > 1024 * 1024 and "secondary" in product:
+            del product["secondary"]
+            payload = json.dumps(product, indent=1, allow_nan=False)
+        return payload
+    except ValueError as exc:
+        raise ValueError(f"Cannot write product.json: {exc}") from exc
 
 
 def _validate(config, rules, app_dir, writer):

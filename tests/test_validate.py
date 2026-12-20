@@ -123,6 +123,46 @@ def test_valid_upload_links_files_and_passes_metadata(tmp_path):
     assert json.loads((work / "product.json").read_text()) == product
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_metadata_fails_before_publishing(tmp_path, value):
+    work = _upload(tmp_path)
+    config = json.loads((work / "config.json").read_text())
+    config["_outputs"][0]["meta"]["measurements"] = [1.0, value]
+    (work / "config.json").write_text(json.dumps(config))
+
+    with pytest.raises(ValueError, match=r"Cannot write product\.json"):
+        validate.run(work, RULES)
+    assert not (work / "product.json").exists()
+    assert not (work / "output").exists()
+
+
+def test_product_preserves_quoted_nan_and_finite_numbers(tmp_path):
+    work = _upload(tmp_path)
+    config = json.loads((work / "config.json").read_text())
+    meta = {"NaN": "NaN value", "measurements": [0, 1.5, None]}
+    config["_outputs"][0]["meta"] = meta
+    (work / "config.json").write_text(json.dumps(config))
+
+    validate.run(work, RULES)
+    assert json.loads((work / "product.json").read_text())["meta"] == meta
+
+
+def test_invalid_product_on_rerun_keeps_previous_output(tmp_path):
+    work = _upload(tmp_path)
+    validate.run(work, RULES)
+    original = (work / "product.json").read_bytes()
+    (work / "output" / "previous").touch()
+    config = json.loads((work / "config.json").read_text())
+    config["_outputs"][0]["meta"]["score"] = float("nan")
+    (work / "config.json").write_text(json.dumps(config))
+
+    result = subprocess.run([sys.executable, str(ROOT / "validate.py")], cwd=work, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "Cannot write product.json" in result.stderr
+    assert (work / "product.json").read_bytes() == original
+    assert (work / "output" / "previous").exists()
+
+
 @pytest.mark.parametrize("kind", ["preview", "empty", "file", "dangling_symlink"])
 def test_rerun_with_secondary_path_clears_previous_declaration(tmp_path, kind):
     work = _upload(tmp_path)
