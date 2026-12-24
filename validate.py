@@ -167,6 +167,47 @@ def _consistency(results):
     return warnings
 
 
+def tck_count(path):
+    """Streamline count from an MRtrix .tck text header, or None when it has no usable count line."""
+    with open(path, "rb") as f:
+        head = f.read(65536)
+    lines = head.split(b"\n")
+    if not lines or lines[0].strip() != b"mrtrix tracks":
+        raise ValueError("not an MRtrix track file")
+    for line in lines[1:]:
+        line = line.strip()
+        if line == b"END":
+            break
+        key, _, value = line.partition(b":")
+        if key.strip() == b"count":
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
+def loose_tracts(app_dir, rule, uploaded):
+    """{name: (path, count)} when an App wrote neuro/tcks only as loose .tck files at its output root.
+
+    Returns None unless that is the only reading: tcks/ and tcks.json are both absent and every
+    loose .tck has an MRtrix header.
+    """
+    if not app_dir or not rule or rule.get("name") != "neuro/tcks":
+        return None
+    for fid, name in (("tcks", "tcks"), ("tcks_json", "tcks.json")):
+        if os.path.lexists(uploaded.get(fid, app_dir / name)) or os.path.lexists(app_dir / name):
+            return None
+    found = {}
+    for entry in sorted(app_dir.iterdir()):
+        if entry.name.lower().endswith(".tck") and len(entry.name) > 4 and entry.is_file():
+            try:
+                found[entry.name] = (entry, tck_count(entry))
+            except (OSError, ValueError):
+                return None
+    return found or None
+
+
 def run(workdir, rules):
     workdir = pathlib.Path(workdir)
     os.chdir(workdir)
@@ -255,9 +296,31 @@ def _validate(config, rules, app_dir, writer):
                 raise
             product["errors"].append(f"Cannot publish {target}: {exc}")
 
+    # An App that wrote neuro/tcks as loose .tck files gets the standard tcks/ + tcks.json built
+    # from them, so downstream Apps can read it. The loose originals are kept below as extras.
+    rebuilt = set()
+    tracts = loose_tracts(app_dir, rule, uploaded) if is_app and not product["errors"] else None
+    if tracts:
+        try:
+            for name, (path, _) in tracts.items():
+                writer.add(path, f"tcks/{name}", hard_link=True)  # tcks/ must survive `cp -R`
+            writer.write("tcks.json", json.dumps([{"name": name[:-4], "filename": name, "nfibers": count}
+                                                  for name, (_, count) in tracts.items()], indent=1))
+            rebuilt = {"tcks", "tcks_json"}
+            product["warnings"].append(
+                f"App output does not match the catalog for this datatype; rebuilt tcks/ and tcks.json from "
+                f"{len(tracts)} loose .tck files at the output root (originals kept). Please update the App "
+                "to write tcks/ and tcks.json.")
+        except (ValueError, OSError, RuntimeError) as exc:
+            if not writer.materialize and not isinstance(exc, ValueError):
+                raise
+            product["errors"].append(f"Cannot publish tcks/: {exc}")
+
     results = {}
     for f in files:
         target = f.get("filename") or f.get("dirname")
+        if f["id"] in rebuilt:
+            continue
         if root_report and f["id"] == "html" and not os.path.lexists(uploaded.get("html", "")):
             continue  # A root report may be self-contained or reference loose sibling assets.
         if f["id"] not in uploaded:

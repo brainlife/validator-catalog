@@ -64,9 +64,20 @@ and older Apps without a dedicated output folder continue to use only the config
   it. A root report identified by an HTML document marker can be self-contained or use loose assets,
   so a separate `html/` directory is optional for this layout. Existing nested reports stay in `html/`
   with their original asset paths. An assets-only folder without a report gets a warning.
-- Loose image or tract files do not replace a collection's manifest and data folder, and a
-  parcellation image still needs its label mapping. An App output missing these is archived as
-  written, with a warning naming each missing component.
+- A `neuro/tcks` App that wrote its bundles only as loose `.tck` files at the output root, with no
+  `tcks/` folder and no `tcks.json`, gets the standard layout rebuilt from them: each file is
+  published as `tcks/<name>.tck`, and `tcks.json` is generated as a list of
+  `{"name": "<name>", "filename": "<name>.tck", "nfibers": <count>}`, the format
+  app-optic-radiation-track writes. `nfibers` is the `count:` line of the MRtrix header (the text
+  before `END`), or `null` when the header has none. The loose originals are kept too. A warning
+  says the layout was rebuilt so the App developer still fixes the App. Nothing is rebuilt when the
+  App also wrote a `tcks/` folder or a `tcks.json`, or when any loose `.tck` lacks an MRtrix header;
+  those outputs are archived as written, as below. On symlink runners the `tcks/` files are hard
+  links (a symlink if that fails), so a dependent App can `cp -R` the folder.
+- Other loose image or tract files do not replace a collection's manifest and data folder, and a
+  parcellation image still needs its label mapping. `generic/images` is not rebuilt because its
+  `images.json` format is not documented. An App output missing these is archived as written, with
+  a warning naming each missing component.
 
 Batch runners that explicitly set `_catalog_batch.materialize_output` to `true` receive regular
 output files and directories, including companion assets and canonical aliases. This supports S3
